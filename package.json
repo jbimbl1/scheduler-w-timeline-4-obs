@@ -1,5 +1,5 @@
 {
-  "name": "obs-timeline-scheduler",
+  "name": "scheduler-w-timeline-for-obs",
   "version": "1.0.0",
   "description": "Browser-based 24-hour timeline playout scheduler for OBS Studio (Windows, macOS, Linux)",
   "main": "server/index.js",
@@ -9,7 +9,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "type": "module",
   "dependencies": {
     "@ffprobe-installer/ffprobe": "^2.1.2",

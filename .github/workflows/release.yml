@@ -41,11 +41,10 @@ jobs:
 
       - name: Assemble bundle
         run: |
-          NAME="obs-timeline-scheduler-${{ matrix.target }}"
+          NAME="scheduler-w-timeline-for-obs-${{ matrix.target }}"
           OUT="dist/$NAME"
           mkdir -p "$OUT/runtime"
-          cp -R server shared public package.json package-lock.json README.md "$OUT/"
-          [ -f LICENSE ] && cp LICENSE "$OUT/" || true
+          cp -R server shared public package.json package-lock.json README.md LICENSE THIRD-PARTY-NOTICES.md "$OUT/"
           (cd "$OUT" && npm ci --omit=dev --ignore-scripts)
           if [ "$RUNNER_OS" = "Windows" ]; then
             cp "$(node -p process.execPath)" "$OUT/runtime/node.exe"
@@ -62,6 +61,36 @@ jobs:
             find "$OUT/node_modules/@ffprobe-installer" -type f -name ffprobe -exec chmod +x {} \;
           fi
           echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      # License texts for what the zip bundles (see THIRD-PARTY-NOTICES.md).
+      - name: Add third-party licenses
+        run: |
+          L="dist/$NAME/licenses"
+          mkdir -p "$L"
+          curl -fsSL https://www.gnu.org/licenses/gpl-3.0.txt -o "$L/GPL-3.0.txt"
+          curl -fsSL "https://raw.githubusercontent.com/nodejs/node/$(node -v)/LICENSE" -o "$L/Node.js-LICENSE.txt"
+          cd "dist/$NAME"
+          FFPROBE="$(node -p "require('@ffprobe-installer/ffprobe').path")"
+          {
+            echo "ffprobe bundled in this download: $(basename "$FFPROBE") from $(node -p "require('@ffprobe-installer/ffprobe').url || 'npm @ffprobe-installer'")"
+            echo "Licensed under GPL-3.0 (see GPL-3.0.txt). Where to get the source: THIRD-PARTY-NOTICES.md"
+            echo
+            "$FFPROBE" -version
+          } > licenses/ffprobe-version.txt
+          node -e '
+            const fs = require("fs"), path = require("path"); const rows = [];
+            (function walk(dir) {
+              for (const n of fs.readdirSync(dir)) {
+                if (n.startsWith(".")) continue;
+                const p = path.join(dir, n);
+                if (n.startsWith("@")) { walk(p); continue; }
+                const pj = path.join(p, "package.json");
+                if (fs.existsSync(pj)) { const j = JSON.parse(fs.readFileSync(pj, "utf8")); rows.push(`${j.name}@${j.version}  ${typeof j.license === "string" ? j.license : JSON.stringify(j.license)}`); }
+                if (fs.existsSync(path.join(p, "node_modules"))) walk(path.join(p, "node_modules"));
+              }
+            })("node_modules");
+            fs.writeFileSync("licenses/npm-packages.txt", "npm packages in node_modules/ (license text in each package folder)\n\n" + [...new Set(rows)].sort().join("\n") + "\n");'
+          ls -l licenses; head -3 licenses/ffprobe-version.txt
 
       - name: Smoke test the bundle
         run: |

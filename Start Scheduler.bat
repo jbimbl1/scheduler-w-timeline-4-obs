@@ -1,8 +1,8 @@
 @echo off
-rem OBS Timeline Scheduler launcher for Windows. Double-click to start.
+rem Scheduler w/ Timeline for OBS launcher for Windows. Double-click to start.
 setlocal
 cd /d "%~dp0"
-title OBS Timeline Scheduler
+title Scheduler w/ Timeline for OBS
 
 rem Use the Node.js bundled with the release download, else one on PATH.
 set "NODE=%~dp0runtime\node.exe"

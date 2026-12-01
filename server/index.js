@@ -285,7 +285,7 @@ server.on('error', (err) => {
 });
 
 server.listen(PORT, async () => {
-  console.log(`OBS Timeline Scheduler running at http://localhost:${PORT}`);
+  console.log(`Scheduler w/ Timeline for OBS running at http://localhost:${PORT}`);
   console.log('Keep this window open while scheduling. Press Ctrl+C to stop.');
   openBrowser(`http://localhost:${PORT}`);
   await connectObs();

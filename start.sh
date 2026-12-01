@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OBS Timeline Scheduler launcher for macOS and Linux.
+# Scheduler w/ Timeline for OBS launcher for macOS and Linux.
 # Run ./start.sh (macOS users can double-click "Start Scheduler.command").
 set -e
 cd "$(dirname "$0")"

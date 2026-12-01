@@ -1,10 +1,15 @@
-# OBS Timeline Scheduler
+# Scheduler w/ Timeline for OBS
 
 A browser-based playout scheduler for OBS Studio. A 24-hour timeline keeps
 sliding to the left; whatever crosses the **Now** pin is played out in OBS over
 the OBS WebSocket (v5) protocol.
 
 Runs on **Windows, macOS and Linux**.
+
+> This is an independent, free and open-source tool that works with
+> [OBS Studio](https://obsproject.com). It is not affiliated with, sponsored
+> or endorsed by the OBS Project. OBS and OBS Studio are trademarks of the
+> OBS Project.
 
 ## Install (no setup needed)
 
@@ -13,11 +18,11 @@ Runs on **Windows, macOS and Linux**.
 
    | System | File |
    | --- | --- |
-   | Windows 10/11 | `obs-timeline-scheduler-windows-x64.zip` |
-   | macOS, Apple Silicon (M1–M4) | `obs-timeline-scheduler-macos-arm64.zip` |
-   | macOS, Intel | `obs-timeline-scheduler-macos-x64.zip` |
-   | Linux (x64) | `obs-timeline-scheduler-linux-x64.zip` |
-   | Linux (ARM64, e.g. Raspberry Pi 5) | `obs-timeline-scheduler-linux-arm64.zip` |
+   | Windows 10/11 | `scheduler-w-timeline-for-obs-windows-x64.zip` |
+   | macOS, Apple Silicon (M1–M4) | `scheduler-w-timeline-for-obs-macos-arm64.zip` |
+   | macOS, Intel | `scheduler-w-timeline-for-obs-macos-x64.zip` |
+   | Linux (x64) | `scheduler-w-timeline-for-obs-linux-x64.zip` |
+   | Linux (ARM64, e.g. Raspberry Pi 5) | `scheduler-w-timeline-for-obs-linux-arm64.zip` |
 
 2. Unzip it anywhere (your settings and schedule are saved in a `data`
    folder next to it, so pick a place you keep).
@@ -47,7 +52,7 @@ Needs Node.js 18 or newer.
 
 ```bash
 git clone <this repository's URL>
-cd obs-timeline-scheduler
+cd scheduler-w-timeline-for-obs
 npm install
 npm start
 ```
@@ -368,3 +373,10 @@ public/js/setup.js     Setup / Settings form
 ```
 
 `npm test` runs the unit tests (occurrences, ordering, playout diff).
+
+## License
+
+MIT, see [LICENSE](LICENSE). The release downloads also bundle Node.js (MIT)
+and ffprobe from FFmpeg (GPL-3.0), which keep their own licenses; see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for details and where to get
+the ffprobe source code.
