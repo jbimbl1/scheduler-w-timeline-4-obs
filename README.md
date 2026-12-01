@@ -1,4 +1,6 @@
 # Scheduler w/ Timeline for OBS
+<p align="center"><img width="2560" height="627" alt="scheduler w timeline github banner" src="https://github.com/user-attachments/assets/3f74b1c5-758e-4fb2-9e36-072cb3dd4d1d" /></p>
+
 
 A browser-based playout scheduler for OBS Studio. A 24-hour timeline keeps
 sliding to the left; whatever crosses the **Now** pin is played out in OBS over
