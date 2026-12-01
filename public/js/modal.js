@@ -5,7 +5,7 @@ import { normalizeRepeat } from '/shared/occurrences.js';
 import { instanceFiles, episodeLabel as epLabel } from '/shared/media-order.js';
 import { api } from './api.js';
 import { parseCountdown, formatCountdown, displayFormat } from '/shared/countdown.js';
-import { normalizeVideo, normalizeOverlay, overlayAt, planVideo, videoSources, videoFolders, episodeLabel } from '/shared/video-plan.js';
+import { normalizeVideo, normalizeOverlay, overlayAt, planVideo, videoSources, videoFolders, episodeLabel, splitPoints } from '/shared/video-plan.js';
 import { DEFAULT_LOAD_PAD_SEC, MAX_LOAD_PAD_SEC, loadPadMs, mpvCardLength, playlistLength, expandMpvPlaylist } from '/shared/mpv-playlist.js';
 
 const newId = (p = 'c') => `${p}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
@@ -390,7 +390,7 @@ export function openInstanceModal(opts) {
 
     if (isTemplate) return;
 
-    if (c.kind === 'video') body.append(videoSection(), overlaySection());
+    if (c.kind === 'video') body.append(videoSection(), splitsSection(), overlaySection());
 
     // --- OBS source settings
     if (c.kind === 'browser') {
@@ -534,9 +534,6 @@ export function openInstanceModal(opts) {
       };
       fields.push(fileSelect('Bumper before commercials (going to break)', v.bumperOut, set('bumperOut')));
       if (v.commercials !== 'after_only') fields.push(fileSelect('Bumper coming back from break', v.bumperIn, set('bumperIn')));
-      if (v.commercials === 'within_only' || v.commercials === 'both') {
-        fields.push(fieldInput({ key: 'breaks', label: 'Breaks within each video', type: 'number', min: 0, max: 20 }, v.breaks, (val) => { v.breaks = Math.max(0, Math.min(20, Math.floor(val ?? 0))); showPreview(); }));
-      }
       if (v.commercials === 'both' || v.order === 'random') {
         fields.push(fieldInput({ key: 'breakLength', label: 'Length of each break (m:ss)', type: 'text', placeholder: '2:00' }, fmtShort(v.breakLength), (val) => { const ms = parseShort(val); if (Number.isFinite(ms) && ms >= 5000) { v.breakLength = ms; showPreview(); } }));
       }
@@ -544,7 +541,7 @@ export function openInstanceModal(opts) {
         v.commercials === 'within_only' ? 'As many random videos as fit play, each with the breaks above inside it; time left over makes the breaks a little longer.'
           : v.commercials === 'after_only' ? 'As many random videos as fit play, each followed by a break of the length above; time left over goes to the last break.'
             : 'As many random videos as fit play, each with the breaks above inside it and one after it; time left over goes to the last break.')
-        : v.commercials === 'within_only' ? 'Whole videos that fit play with breaks evenly spaced inside them; the time left is shared by the breaks.'
+        : v.commercials === 'within_only' ? 'Whole videos that fit play with a break at each split (see Splits); the time left is shared by the breaks.'
         : v.commercials === 'after_only' ? 'Whole videos that fit play first; commercials fill the rest of the card.'
           : 'Breaks of the length above play inside each video; whatever time is left plays as commercials after.'));
     }
@@ -553,6 +550,111 @@ export function openInstanceModal(opts) {
     // keep the preview in step with the Start / End fields
     for (const inp of body.querySelectorAll('input[type="datetime-local"]')) inp.addEventListener('input', showPreview);
     return section('Video', true, ...fields, preview);
+  }
+
+  // --- splits: how many breaks go inside each video and where (seek into the
+  // video). Each part resumes where the one before it was split; the list
+  // below works out when every part goes on air.
+  let splitDraft = null;   // the split inputs as typed (ms or NaN) once edited
+  let splitError = '';
+  function splitsSection() {
+    const v = c.video;
+    if (v.commercials !== 'within_only' && v.commercials !== 'both') {
+      return section('Splits', false, el('p', { class: 'hint wide' }, 'Splitting a video puts a commercial break between its parts. Set Commercials (above) to “Within only” or “Both” to choose the splits.'));
+    }
+    const rows = el('div', { class: 'split-rows wide' });
+    const parts = el('div', { class: 'split-parts wide' });
+    const msg = el('p', { class: 'hint wide' });
+    const clock = (rel) => { const d = new Date(c.start + rel); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`; };
+    // the first occurrence's plan, and the segments of its first video up to the next video
+    const firstVideo = () => {
+      const plan = planVideo({ ...c, video: normalizeVideo(v), duration: end - c.start }, 0, files);
+      const first = plan.segments.find((s) => s.role === 'program');
+      const segs = [];
+      for (const s of plan.segments) {
+        if (s.role === 'program' && first && s.path !== first.path) break;
+        segs.push(s);
+      }
+      const playLen = segs.filter((s) => s.role === 'program').reduce((t, s) => t + (s.end - s.start), 0);
+      return { plan, first, segs, playLen };
+    };
+    // the split times in use: what was typed, else the planner's (custom or even)
+    const currentPoints = (playLen) => splitDraft || splitPoints(normalizeVideo(v), playLen || 0);
+    const commit = () => {
+      splitError = '';
+      if (!splitDraft) return;
+      if (splitDraft.some((p) => !Number.isFinite(p) || p <= 0)) splitError = 'Every split must be a time after 0:00:00, like 0:12:30.';
+      else if (splitDraft.some((p, i) => i && p <= splitDraft[i - 1])) splitError = 'Each split must come after the one before it.';
+      if (!splitError) v.splitAt = splitDraft.slice();
+    };
+    const modeLabel = el('span', { class: 'flabel' });
+    const showParts = () => {
+      const { first, segs, playLen } = firstVideo();
+      modeLabel.textContent = v.breaks && v.splitAt?.length === v.breaks ? 'Split times are set by hand' : 'Split times are spaced evenly';
+      parts.innerHTML = '';
+      msg.className = 'hint wide' + (splitError ? ' bad' : '');
+      if (splitError) { msg.textContent = splitError; return; }
+      if (!first) { msg.className = 'hint wide bad'; msg.textContent = 'Choose a video folder (with known lengths) to see where each part starts.'; return; }
+      const fileLen = first.fileDuration || playLen;
+      const late = (v.splitAt || []).filter((p) => p >= playLen);
+      msg.textContent = `${first.name}: ${v.breaks + 1} part${v.breaks ? 's' : ''} from a ${fmtSeek(fileLen)} video${playLen < fileLen - 1000 ? ` (cut to ${fmtSeek(playLen)} to fit the card)` : ''}.`
+        + (late.length ? ` ⚠ ${late.length} split${late.length === 1 ? ' is' : 's are'} past the end of this video, so that break plays after it.` : '')
+        + ' The same split times apply to every video this card plays.';
+      if (late.length) msg.className = 'hint wide bad';
+      let brk = null;
+      const flushBreak = () => {
+        if (!brk) return;
+        parts.append(el('div', { class: 'split-part brk' }, el('span', { class: 'pname' }, 'Break'), el('span', {}, fmtShort(brk.end - brk.start)), el('span', { class: 'pair' }, `${clock(brk.start)} → ${clock(brk.end)}`)));
+        brk = null;
+      };
+      for (const s of segs) {
+        if (s.role !== 'program') { brk = brk ? { ...brk, end: s.end } : { start: s.start, end: s.end }; continue; }
+        flushBreak();
+        parts.append(el('div', { class: 'split-part' },
+          el('span', { class: 'pname' }, `Part ${s.part || 1}`),
+          el('span', { title: 'Position in the video' }, `${fmtSeek(s.seek)} → ${fmtSeek(s.seek + (s.end - s.start))}`),
+          el('span', { class: 'pair', title: 'On air (first occurrence)' }, `${clock(s.start)} → ${clock(s.end)}`)));
+      }
+      flushBreak();
+    };
+    const buildRows = () => {
+      rows.innerHTML = '';
+      const pts = currentPoints(firstVideo().playLen);
+      pts.forEach((p, i) => {
+        const inp = el('input', { type: 'text', placeholder: '0:00:00' });
+        inp.value = Number.isFinite(p) ? fmtSeek(p) : '';
+        inp.addEventListener('input', () => {
+          // first edit: freeze the shown times as custom splits
+          if (!splitDraft) splitDraft = currentPoints(firstVideo().playLen).slice();
+          splitDraft[i] = inp.value.trim() ? parseSeek(inp.value) : NaN;
+          commit(); showParts();
+        });
+        rows.append(el('div', { class: 'field' }, el('span', { class: 'flabel' }, `Split ${i + 1} at (h:mm:ss into the video)`), inp));
+      });
+    };
+    const count = fieldInput({ key: 'breaks', label: 'Number of splits (breaks within each video)', type: 'number', min: 0, max: 20 }, v.breaks, (val) => {
+      const n = Math.max(0, Math.min(20, Math.floor(val ?? 0)));
+      if (n === v.breaks) return;
+      const { playLen } = firstVideo();
+      const custom = splitDraft || (v.splitAt?.length === v.breaks ? v.splitAt.slice() : null);
+      v.breaks = n;
+      if (custom) {
+        // keep the splits already chosen; new ones share the rest of the video
+        const kept = custom.slice(0, n);
+        const last = kept.length ? kept.at(-1) : 0;
+        const add = n - kept.length;
+        for (let i = 1; i <= add; i++) kept.push(Math.round(last + ((Math.max(playLen, last) - last) * i) / (add + 1)));
+        splitDraft = kept;
+        commit();
+        if (splitError) { splitDraft = null; splitError = ''; v.splitAt = []; }   // no room left: back to even
+      } else { splitDraft = null; v.splitAt = []; }
+      buildRows(); showParts();
+    });
+    const evenBtn = el('button', { class: 'btn small', type: 'button', title: 'Put the splits evenly through each video' }, 'Space evenly');
+    evenBtn.onclick = () => { splitDraft = null; splitError = ''; v.splitAt = []; buildRows(); showParts(); };
+    buildRows(); showParts();
+    for (const inp of body.querySelectorAll('input[type="datetime-local"]')) inp.addEventListener('input', () => { if (!splitDraft && !v.splitAt?.length) buildRows(); showParts(); });
+    return section('Splits', true, count, el('div', { class: 'field' }, modeLabel, evenBtn), rows, msg, parts);
   }
 
   // --- MPV: URL, Fetch info, and playlist mode (one card per song)
@@ -784,6 +886,7 @@ export function openInstanceModal(opts) {
     if (c.kind === 'video') {
       if (!c.video.folder) { errorEl.textContent = 'Choose the folder to play videos from.'; return; }
       if (c.video.commercials !== 'none' && !c.video.adsFolder) { errorEl.textContent = 'Choose the commercials folder (or set Commercials to None).'; return; }
+      if (splitError && (c.video.commercials === 'within_only' || c.video.commercials === 'both')) { errorEl.textContent = `Splits: ${splitError}`; return; }
       c.video = normalizeVideo(c.video);
       if (!c.name) c.name = lastPart(c.video.folder);
     }

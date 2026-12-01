@@ -97,3 +97,36 @@ test('bumpers: out at the start of each break, back right before the video resum
   assert.equal(roles.at(-1), 'ad');                         // and has no back bumper
   checkContiguous(p, 30 * MIN);
 });
+
+test('custom splits: each part resumes at the split, breaks sit between parts', () => {
+  const p = planVideo(clip({ commercials: 'within_only', breaks: 2, splitAt: [5 * MIN, 15 * MIN] }), 0, files);
+  const parts = p.segments.filter((s) => s.role === 'program');
+  assert.deepEqual(parts.map((s) => s.seek), [0, 5 * MIN, 15 * MIN]);
+  assert.deepEqual(parts.map((s) => s.end - s.start), [5 * MIN, 10 * MIN, 7 * MIN]);
+  assert.deepEqual(parts.map((s) => s.part), [1, 2, 3]);
+  // 8 min of leftover shared by the two breaks: part 2 goes on air after 5 + 4 min
+  assert.equal(parts[1].start, 9 * MIN);
+  assert.equal(parts[2].start, 23 * MIN);
+  checkContiguous(p, 30 * MIN);
+});
+
+test('custom splits: unsorted input is sorted; a count mismatch falls back to even spacing', () => {
+  const sorted = planVideo(clip({ commercials: 'within_only', breaks: 2, splitAt: [15 * MIN, 5 * MIN] }), 0, files);
+  assert.deepEqual(sorted.segments.filter((s) => s.role === 'program').map((s) => s.seek), [0, 5 * MIN, 15 * MIN]);
+  const even = planVideo(clip({ commercials: 'within_only', breaks: 1, splitAt: [5 * MIN, 15 * MIN] }), 0, files);
+  assert.deepEqual(even.segments.filter((s) => s.role === 'program').map((s) => s.seek), [0, 11 * MIN]);
+});
+
+test('custom splits: a split past the end of the video puts that break after it', () => {
+  const p = planVideo(clip({ commercials: 'within_only', breaks: 2, splitAt: [10 * MIN, 40 * MIN] }), 0, files);
+  const parts = p.segments.filter((s) => s.role === 'program');
+  assert.deepEqual(parts.map((s) => s.seek), [0, 10 * MIN]);
+  assert.equal(p.segments.at(-1).role === 'program', false);
+  checkContiguous(p, 30 * MIN);
+});
+
+test('custom splits apply to random picks too', () => {
+  const p = planVideo(clip({ order: 'random', commercials: 'within_only', breaks: 1, breakLength: MIN, splitAt: [7 * MIN] }, 30 * MIN, 'rs'), 0, files);
+  const parts = p.segments.filter((s) => s.role === 'program');
+  assert.deepEqual(parts.map((s) => s.seek), [0, 7 * MIN]);
+});

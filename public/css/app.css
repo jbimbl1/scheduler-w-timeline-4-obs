@@ -328,3 +328,14 @@ label.check input { margin: 0; width: auto; }
 .check-list label.check { margin: 0; }
 .check-list .empty-note { color: var(--text-3); font-size: 12px; }
 #caption-preview strong { color: var(--text); font-weight: 600; }
+
+/* Video instance splits: one seek field per split, then each part's place in the video and on air */
+.split-rows { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
+.split-rows:empty { display: none; }
+.split-parts { display: flex; flex-direction: column; gap: 4px; }
+.split-parts:empty { display: none; }
+.split-part { display: grid; grid-template-columns: 64px 1fr 1fr; gap: 8px; align-items: center; background: var(--bg-3); border: 1px solid var(--line-2); border-left: 3px solid var(--accent); border-radius: 8px; padding: 6px 10px; font: 12px var(--mono); color: var(--text-2); }
+.split-part .pname { font-family: inherit; color: var(--text); font-weight: 600; }
+.split-part .pair { text-align: right; }
+.split-part.brk { border-left-color: var(--text-3); background: transparent; color: var(--text-3); }
+.split-part.brk .pname { color: var(--text-3); font-weight: 400; }

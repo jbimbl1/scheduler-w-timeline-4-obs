@@ -11,6 +11,8 @@
 //   commercials: 'none' | 'within_only' | 'after_only' | 'both'
 //   adsFolder:   folder the commercials are picked from (randomly)
 //   breaks:      commercial breaks inside each video (within_only / both)
+//   splitAt:     optional custom split points (ms into each video, ascending),
+//                one per break; empty = breaks evenly spaced through the video
 //   breakLength: ms per break when commercials = 'both' (the rest goes after)
 //   bumperOut:   video played at the start of every commercial break ("we'll be right back")
 //   bumperIn:    video played at the end of every break inside the video,
@@ -60,11 +62,30 @@ export function normalizeVideo(v = {}) {
     commercials,
     adsFolder: v.adsFolder || '',
     breaks: Math.max(0, Math.min(20, Math.floor(v.breaks ?? 2))),
+    splitAt: normalizeSplits(v.splitAt),
     breakLength: Math.max(5000, Math.round(v.breakLength || DEFAULT_BREAK_MS)),
     bumperOut: v.bumperOut || '',
     bumperIn: v.bumperIn || '',
     overlay: normalizeOverlay(v.overlay),
   };
+}
+
+// Custom split points: positive whole ms, ascending, no duplicates, at most 20.
+export function normalizeSplits(list) {
+  if (!Array.isArray(list)) return [];
+  const pts = list.map(Number).filter((n) => Number.isFinite(n) && n > 0).map(Math.round);
+  return [...new Set(pts)].sort((a, b) => a - b).slice(0, 20);
+}
+
+// Where the breaks go inside a video that plays `playLen` ms: the custom
+// split points when there is one per break, otherwise evenly spaced. A custom
+// point past the end puts that break at the video's end.
+export function splitPoints(v, playLen) {
+  const n = v.breaks;
+  if (n > 0 && v.splitAt?.length === n) return v.splitAt.map((p) => Math.min(p, playLen));
+  const points = [];
+  for (let i = 1; i <= n; i++) points.push(Math.round((playLen * i) / (n + 1)));
+  return points;
 }
 
 // On-screen graphics while a video instance plays. Source names are OBS
@@ -314,9 +335,8 @@ function buildPlan(clip, index, allFiles) {
     let t = 0, b = 0;
     chosen.forEach((f, pi) => {
       const playLen = pi === chosen.length - 1 ? Math.max(0, f.duration - cut) : f.duration;
-      // break points evenly through the part of the video that plays
-      const points = [];
-      for (let i = 1; i <= v.breaks; i++) points.push(Math.round((playLen * i) / (v.breaks + 1)));
+      // break points: the custom splits, or evenly through the part of the video that plays
+      const points = splitPoints(v, playLen);
       let from = 0;
       let part = 1;
       for (const p of points) {
@@ -378,8 +398,9 @@ function fillRandom(clip, index, v, programs, firstIndex, ads, mode, T, seed, bu
   chosen.forEach((f, ci) => {
     const lastVideo = ci === chosen.length - 1;
     let from = 0, part = 1;
+    const points = k ? splitPoints(v, f.duration) : [];
     for (let j = 1; j <= k; j++) {
-      const to = Math.round((f.duration * j) / (k + 1));
+      const to = points[j - 1];
       if (to > from) { segments.push(seg(f, t, t + (to - from), from, 'program', part++)); t += to - from; from = to; }
       fillBreak(segments, ads, t, perWithin, `${seed}:b${b++}`, bumperOut, bumperIn);
       t += perWithin; result.breakCount++;
