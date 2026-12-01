@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import {
   DEFAULT_CAPTIONS, cleanTitle, splitArtistTitle, describeFromName, planCaptionSequence,
   sanitizeCaptions, CaptionRunner,
@@ -118,7 +119,7 @@ test('CaptionRunner shows now, hides, shows next, hides, only touching text and 
   t.mock.timers.tick(5 * S + 1);
   await flush();
   const settings = (name) => obs.calls.filter(([n, a]) => n === 'SetInputSettings' && a.inputName === name).map(([, a]) => a.inputSettings);
-  assert.deepEqual(settings('now_next'), [{ file: 'C:\\bugs\\now.png' }]);
+  assert.deepEqual(settings('now_next'), [{ file: path.join('C:\\bugs', 'now.png') }]);
   assert.deepEqual(settings('music_title'), [{ text: '    Get Lucky' }]);
   assert.deepEqual(settings('music_subtitle'), [{ text: 'Daft Punk' }]);
   assert.ok(obs.calls.every(([n, a]) => n !== 'SetInputSettings' || a.overlay === true), 'overlay keeps font/colour');
@@ -132,7 +133,7 @@ test('CaptionRunner shows now, hides, shows next, hides, only touching text and 
   obs.calls.length = 0;
   t.mock.timers.tick(3 * S);
   await flush();
-  assert.deepEqual(settings('now_next'), [{ file: 'C:\\bugs\\next.png' }]);
+  assert.deepEqual(settings('now_next'), [{ file: path.join('C:\\bugs', 'next.png') }]);
   assert.deepEqual(settings('music_title'), [{ text: '    Flash' }]);
   assert.deepEqual(settings('music_subtitle'), [{ text: 'Queen' }]);
 
