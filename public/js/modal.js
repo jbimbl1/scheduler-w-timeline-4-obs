@@ -1,0 +1,810 @@
+// Instance modal: everything about one instance on the timeline — schedule,
+// seek, repeat rule, playback mode, OBS source settings, audio, filters and
+// transform. Also used (in reduced form) for template instances.
+import { normalizeRepeat } from '/shared/occurrences.js';
+import { instanceFiles, episodeLabel as epLabel } from '/shared/media-order.js';
+import { api } from './api.js';
+import { parseCountdown, formatCountdown, displayFormat } from '/shared/countdown.js';
+import { normalizeVideo, normalizeOverlay, overlayAt, planVideo, videoSources, videoFolders, episodeLabel } from '/shared/video-plan.js';
+import { DEFAULT_LOAD_PAD_SEC, MAX_LOAD_PAD_SEC, loadPadMs, mpvCardLength, playlistLength, expandMpvPlaylist } from '/shared/mpv-playlist.js';
+
+const newId = (p = 'c') => `${p}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+
+const pad2 = (n) => String(n).padStart(2, '0');
+export function toLocalInput(t) {
+  const d = new Date(t);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+export function fromLocalInput(v) { const t = new Date(v).getTime(); return Number.isFinite(t) ? t : NaN; }
+export function fmtSeek(ms) {
+  const s = Math.max(0, Math.round((ms || 0) / 1000));
+  return `${Math.floor(s / 3600)}:${pad2(Math.floor((s % 3600) / 60))}:${pad2(s % 60)}`;
+}
+export function parseSeek(str) {
+  const parts = String(str || '0').trim().split(':').map(Number);
+  if (parts.some((n) => !Number.isFinite(n))) return NaN;
+  let s = 0;
+  for (const p of parts) s = s * 60 + p;
+  return Math.max(0, Math.round(s * 1000));
+}
+
+// ---------- specs ----------
+export const SOURCE_SETTINGS = {
+  ffmpeg_source: [
+    { key: 'looping', label: 'Loop', type: 'checkbox', def: false },
+    { key: 'restart_on_activate', label: 'Restart playback when source becomes active', type: 'checkbox', def: true },
+    { key: 'clear_on_media_end', label: 'Show nothing when playback ends', type: 'checkbox', def: true },
+    { key: 'close_when_inactive', label: 'Close file when inactive', type: 'checkbox', def: false },
+    { key: 'hw_decode', label: 'Use hardware decoding when available', type: 'checkbox', def: false },
+    { key: 'speed_percent', label: 'Speed (%)', type: 'number', min: 1, max: 200, def: 100 },
+    { key: 'color_range', label: 'YUV color range', type: 'select', options: [[0, 'Auto'], [1, 'Partial'], [2, 'Full']], def: 0 },
+  ],
+  image_source: [
+    { key: 'unload', label: 'Unload image when not showing', type: 'checkbox', def: false },
+    { key: 'linear_alpha', label: 'Apply alpha in linear space', type: 'checkbox', def: false },
+  ],
+  vlc_source: [
+    { key: 'loop', label: 'Loop playlist', type: 'checkbox', def: false },
+    { key: 'shuffle', label: 'Shuffle playlist', type: 'checkbox', def: false },
+    { key: 'playback_behavior', label: 'Visibility behavior', type: 'select', options: [['stop_restart', 'Stop when not visible, restart when visible'], ['pause_unpause', 'Pause when not visible, unpause when visible'], ['always_play', 'Always play even when not visible']], def: 'stop_restart' },
+    { key: 'network_caching', label: 'Network caching (ms)', type: 'number', min: 100, max: 60000, def: 400 },
+    { key: 'track', label: 'Audio track', type: 'number', min: 1, max: 10, def: 1 },
+    { key: 'subtitle_enable', label: 'Enable subtitles', type: 'checkbox', def: false },
+  ],
+  slideshow: [
+    { key: 'slide_time', label: 'Time between slides (ms)', type: 'number', min: 50, max: 3600000, def: 8000 },
+    { key: 'transition_speed', label: 'Transition speed (ms)', type: 'number', min: 0, max: 20000, def: 700 },
+    { key: 'loop', label: 'Loop', type: 'checkbox', def: true },
+    { key: 'randomize', label: 'Randomize playback', type: 'checkbox', def: false },
+  ],
+  // obs-mpv "mpv Media" source (files dropped onto an mpv layer)
+  obs_mpv_source: [
+    { key: 'loop', label: 'Loop playlist', type: 'checkbox', def: false },
+    { key: 'shuffle', label: 'Shuffle playlist', type: 'checkbox', def: false },
+    { key: 'hw_decode', label: 'Hardware decoding (GPU decode, CPU copy)', type: 'checkbox', def: false },
+    { key: 'yt_quality', label: 'YouTube quality', type: 'select', options: [['best', 'Best available'], ['1080', 'Up to 1080p'], ['720', 'Up to 720p'], ['480', 'Up to 480p']], def: '1080' },
+    { key: 'subtitles', label: 'Enable subtitles', type: 'checkbox', def: false },
+  ],
+};
+
+export const MPV_FIELDS = [
+  { key: 'url', label: 'URL or file', type: 'text', def: '', wide: true, placeholder: 'https://www.youtube.com/watch?v=…  or  https://www.youtube.com/playlist?list=…' },
+  { key: 'title', label: 'Title (for captions)', type: 'text', def: '', wide: true, placeholder: 'Filled by “Fetch info”, or type it' },
+  { key: 'artist', label: 'Artist (for captions)', type: 'text', def: '', wide: true },
+  { key: 'quality', label: 'YouTube quality', type: 'select', options: [['best', 'Best available'], ['1080', 'Up to 1080p'], ['720', 'Up to 720p'], ['480', 'Up to 480p']], def: '1080' },
+  { key: 'loadPadSec', label: 'Load time allowance (seconds added to each card)', type: 'number', min: 0, max: MAX_LOAD_PAD_SEC, def: DEFAULT_LOAD_PAD_SEC },
+  { key: 'loop', label: 'Loop', type: 'checkbox', def: false },
+  { key: 'shuffle', label: 'Shuffle (playlists)', type: 'checkbox', def: false },
+];
+// shown only for a plain video / stream, or a playlist played as one card
+const MPV_SINGLE_ONLY = new Set(['title', 'artist', 'loop', 'shuffle']);
+
+export const BROWSER_FIELDS = [
+  { key: 'url', label: 'URL', type: 'text', def: 'https://', wide: true },
+  { key: 'width', label: 'Width', type: 'number', min: 1, max: 8192, def: 1920 },
+  { key: 'height', label: 'Height', type: 'number', min: 1, max: 8192, def: 1080 },
+  { key: 'fps', label: 'FPS (0 = OBS default)', type: 'number', min: 0, max: 240, def: 0 },
+  { key: 'css', label: 'Custom CSS', type: 'textarea', def: 'body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }', wide: true },
+  { key: 'shutdown', label: 'Shutdown source when not visible', type: 'checkbox', def: false },
+  { key: 'restartWhenActive', label: 'Refresh browser when scene becomes active', type: 'checkbox', def: false },
+  { key: 'rerouteAudio', label: 'Control audio via OBS', type: 'checkbox', def: false },
+];
+
+export const TEXT_FIELDS = [
+  { key: 'text', label: 'Text', type: 'textarea', def: '', wide: true },
+  { key: 'fontFace', label: 'Font', type: 'text', def: 'Arial', placeholder: 'Arial' },
+  { key: 'fontSize', label: 'Size', type: 'number', min: 1, max: 1000, def: 72 },
+  { key: 'color', label: 'Color', type: 'color', def: '#ffffff' },
+  { key: 'align', label: 'Alignment', type: 'select', options: [['left', 'Left'], ['center', 'Center'], ['right', 'Right']], def: 'left' },
+  { key: 'bold', label: 'Bold', type: 'checkbox', def: false },
+  { key: 'italic', label: 'Italic', type: 'checkbox', def: false },
+];
+
+// Countdown: the time to count from, how to show it, then the Text look.
+export const COUNTDOWN_FIELDS = [
+  { key: 'from', label: 'Count down from', type: 'text', def: '05:00', placeholder: 'HH:MM:SS, MM:SS or SS' },
+  { key: 'format', label: 'Display as', type: 'select', options: [['auto', 'Same as typed'], ['hms', 'HH:MM:SS'], ['ms', 'MM:SS'], ['s', 'SS (seconds)']], def: 'auto' },
+  ...TEXT_FIELDS.filter((f) => f.key !== 'text'),
+];
+
+export const AUDIO_FIELDS = [
+  { key: 'volumeDb', label: 'Volume (dB)', type: 'number', min: -100, max: 26, step: 0.1, def: 0 },
+  { key: 'muted', label: 'Mute', type: 'checkbox', def: false },
+  { key: 'monitor', label: 'Audio monitoring', type: 'select', options: [['none', 'Monitor off'], ['monitorOnly', 'Monitor only (mute output)'], ['monitorAndOutput', 'Monitor and output']], def: 'none' },
+];
+
+export const TRANSFORM_FIELDS = [
+  { key: 'positionX', label: 'Position X', type: 'number', def: 0 },
+  { key: 'positionY', label: 'Position Y', type: 'number', def: 0 },
+  { key: 'scale', label: 'Scale (%)', type: 'number', min: 1, max: 1000, def: 100 },
+  { key: 'rotation', label: 'Rotation (°)', type: 'number', min: -360, max: 360, def: 0 },
+  { key: 'cropLeft', label: 'Crop left', type: 'number', min: 0, def: 0 },
+  { key: 'cropTop', label: 'Crop top', type: 'number', min: 0, def: 0 },
+  { key: 'cropRight', label: 'Crop right', type: 'number', min: 0, def: 0 },
+  { key: 'cropBottom', label: 'Crop bottom', type: 'number', min: 0, def: 0 },
+];
+
+export const FILTERS = [
+  { id: 'color', kind: 'color_filter_v2', label: 'Color Correction', media: 'video', params: [
+    { key: 'gamma', label: 'Gamma', min: -3, max: 3, step: 0.01, def: 0 },
+    { key: 'contrast', label: 'Contrast', min: -4, max: 4, step: 0.01, def: 0 },
+    { key: 'brightness', label: 'Brightness', min: -1, max: 1, step: 0.01, def: 0 },
+    { key: 'saturation', label: 'Saturation', min: -1, max: 5, step: 0.01, def: 0 },
+    { key: 'hue_shift', label: 'Hue shift', min: -180, max: 180, step: 1, def: 0 },
+    { key: 'opacity', label: 'Opacity', min: 0, max: 1, step: 0.01, def: 1 },
+  ] },
+  { id: 'crop', kind: 'crop_filter', label: 'Crop / Pad', media: 'video', fixed: { relative: true }, params: [
+    { key: 'left', label: 'Left', min: -4096, max: 4096, step: 1, def: 0 },
+    { key: 'top', label: 'Top', min: -4096, max: 4096, step: 1, def: 0 },
+    { key: 'right', label: 'Right', min: -4096, max: 4096, step: 1, def: 0 },
+    { key: 'bottom', label: 'Bottom', min: -4096, max: 4096, step: 1, def: 0 },
+  ] },
+  { id: 'sharp', kind: 'sharpness_filter', label: 'Sharpen', media: 'video', params: [
+    { key: 'sharpness', label: 'Sharpness', min: 0, max: 1, step: 0.01, def: 0.08 },
+  ] },
+  { id: 'gain', kind: 'gain_filter', label: 'Gain', media: 'audio', params: [
+    { key: 'db', label: 'Gain (dB)', min: -30, max: 30, step: 0.1, def: 0 },
+  ] },
+  { id: 'comp', kind: 'compressor_filter', label: 'Compressor', media: 'audio', params: [
+    { key: 'ratio', label: 'Ratio (X:1)', min: 1, max: 32, step: 0.5, def: 10 },
+    { key: 'threshold', label: 'Threshold (dB)', min: -60, max: 0, step: 0.5, def: -18 },
+    { key: 'attack_time', label: 'Attack (ms)', min: 1, max: 500, step: 1, def: 6 },
+    { key: 'release_time', label: 'Release (ms)', min: 1, max: 1000, step: 1, def: 60 },
+    { key: 'output_gain', label: 'Output gain (dB)', min: -32, max: 32, step: 0.1, def: 0 },
+  ] },
+  { id: 'lim', kind: 'limiter_filter', label: 'Limiter', media: 'audio', params: [
+    { key: 'threshold', label: 'Threshold (dB)', min: -60, max: 0, step: 0.5, def: -6 },
+    { key: 'release_time', label: 'Release (ms)', min: 1, max: 1000, step: 1, def: 60 },
+  ] },
+  { id: 'ns', kind: 'noise_suppress_filter', label: 'Noise Suppression', media: 'audio', params: [
+    { key: 'method', label: 'Method', type: 'select', options: [['speex', 'Speex (low CPU, low quality)'], ['rnnoise', 'RNNoise (good quality, more CPU)']], def: 'speex' },
+    { key: 'suppress_level', label: 'Suppression level (dB, Speex)', min: -60, max: 0, step: 1, def: -30 },
+  ] },
+];
+
+const WEEKDAYS = [['1', 'Mon'], ['2', 'Tue'], ['3', 'Wed'], ['4', 'Thu'], ['5', 'Fri'], ['6', 'Sat'], ['0', 'Sun']];
+
+function kindOf(inputKind) {
+  const k = inputKind || '';
+  for (const key of Object.keys(SOURCE_SETTINGS)) if (k.startsWith(key)) return key;
+  return k.startsWith('browser_source') ? 'browser_source' : null;
+}
+export const isBrowserLayer = (layer) => (layer?.inputKind || '').startsWith('browser_source');
+export const isTextLayer = (layer) => (layer?.inputKind || '').startsWith('text_');
+export const isMpvLayer = (layer) => (layer?.inputKind || '').startsWith('obs_mpv_source');
+// Video blocks play through Media Source (ffmpeg) or VLC Source layers.
+export const isVideoBlockLayer = (layer) => /^(ffmpeg_source|vlc_source)/.test(layer?.inputKind || '');
+
+const COMMERCIAL_OPTIONS = [
+  ['none', 'None — no commercials'],
+  ['within_only', 'Within only — cut into the video, then resume'],
+  ['after_only', 'After only — fill the time after the video'],
+  ['both', 'Both — breaks within and fill after'],
+];
+// "2:30", "90" (seconds) or "1:00:00" → ms
+function parseShort(str) {
+  const parts = String(str || '').trim().split(':').map(Number);
+  if (!parts.length || parts.some((n) => !Number.isFinite(n) || n < 0)) return NaN;
+  return parts.reduce((t, n) => t * 60 + n, 0) * 1000;
+}
+function fmtShort(ms) {
+  const s = Math.round((ms || 0) / 1000);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h ? `${h}:${pad2(m)}:${pad2(r)}` : `${m}:${pad2(r)}`;
+}
+const lastPart = (p) => String(p || '').split(/[\\/]/).pop();
+// "Media / TV Shows / Season 1" for a folder under a media root
+function folderLabel(path, roots) {
+  const root = roots.find((r) => path.toLowerCase().startsWith(r.toLowerCase()));
+  if (!root || root.length >= path.length) return lastPart(path);
+  return [lastPart(root), ...path.slice(root.length).split(/[\\/]/).filter(Boolean)].join(' / ');
+}
+
+// Which media aspects an instance has (for audio section / filters).
+function aspects(clip) {
+  if (clip.kind === 'browser' || clip.kind === 'show' || clip.kind === 'mpv' || clip.kind === 'video') return { video: true, audio: true };
+  if (clip.kind === 'text' || clip.kind === 'countdown') return { video: true, audio: false };
+  const t = clip.media?.type;
+  if (clip.media?.mode === 'sequence' || clip.media?.mode === 'random') return { video: true, audio: true };
+  return { video: t === 'video' || t === 'image', audio: t === 'video' || t === 'audio' };
+}
+
+// ---------- DOM helpers ----------
+const el = (tag, attrs = {}, ...children) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') n.className = v;
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+    else if (v != null) n.setAttribute(k, v);
+  }
+  for (const c of children) if (c != null) n.append(c);
+  return n;
+};
+
+function fieldInput(spec, value, onChange) {
+  let input;
+  if (spec.type === 'checkbox') {
+    input = el('input', { type: 'checkbox' });
+    input.checked = !!value;
+    input.addEventListener('change', () => onChange(input.checked));
+    return el('label', { class: 'check' }, input, ' ', spec.label);
+  }
+  if (spec.type === 'select') {
+    input = el('select');
+    for (const [v, label] of spec.options) input.append(el('option', { value: String(v) }, label));
+    input.value = String(value ?? spec.def);
+    input.addEventListener('change', () => { const raw = input.value; const opt = spec.options.find((o) => String(o[0]) === raw); onChange(opt ? opt[0] : raw); });
+  } else if (spec.type === 'textarea') {
+    input = el('textarea', { rows: 3 });
+    input.value = value ?? '';
+    input.addEventListener('input', () => onChange(input.value));
+  } else if (spec.type === 'weekdays') {
+    const wrap = el('div', { class: 'weekdays' });
+    const set = new Set((value || []).map(String));
+    for (const [v, label] of WEEKDAYS) {
+      const cb = el('input', { type: 'checkbox', value: v });
+      cb.checked = set.has(v);
+      cb.addEventListener('change', () => { if (cb.checked) set.add(v); else set.delete(v); onChange([...set].map(Number)); });
+      wrap.append(el('label', { class: 'day' }, cb, label));
+    }
+    return el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, spec.label), wrap);
+  } else {
+    input = el('input', { type: spec.type === 'datetime' ? 'datetime-local' : (spec.type || 'text'), step: spec.type === 'datetime' ? '1' : spec.step, min: spec.min, max: spec.max, placeholder: spec.placeholder });
+    input.value = value ?? '';
+    input.addEventListener('input', () => onChange(spec.type === 'number' ? (input.value === '' ? null : Number(input.value)) : input.value));
+    if (spec.type === 'number' && spec.min != null && spec.max != null && spec.step != null && (spec.max - spec.min) / spec.step <= 2000) {
+      const range = el('input', { type: 'range', min: spec.min, max: spec.max, step: spec.step });
+      range.value = value ?? spec.def ?? 0;
+      range.addEventListener('input', () => { input.value = range.value; onChange(Number(range.value)); });
+      input.addEventListener('input', () => { range.value = input.value; });
+      return el('div', { class: 'field' + (spec.wide ? ' wide' : '') }, el('span', { class: 'flabel' }, spec.label), el('div', { class: 'slider' }, range, input));
+    }
+  }
+  return el('div', { class: 'field' + (spec.wide ? ' wide' : '') }, el('span', { class: 'flabel' }, spec.label), input);
+}
+
+function section(title, open = false, ...body) {
+  const d = el('details', { class: 'msection' }, el('summary', {}, title), el('div', { class: 'mbody' }, ...body));
+  if (open) d.open = true;
+  return d;
+}
+
+// ---------- the modal ----------
+let current = null;
+export function closeModal() { current?.remove(); current = null; }
+
+/**
+ * opts: { clip, layers, files, mode: 'add'|'edit', kind: 'media'|'folder'|'browser'|'template',
+ *         lockLayer, onSubmit(clip) }
+ * `clip` is a draft or an existing clip; a modified copy is handed to onSubmit.
+ */
+export function openInstanceModal(opts) {
+  closeModal();
+  const { layers = [], files = [], mode = 'add', kind, lockLayer = false } = opts;
+  const c = structuredClone(opts.clip);
+  c.repeat = normalizeRepeat(c.repeat);
+  c.settings = c.settings || {};
+  c.settings.source = c.settings.source || {};
+  c.settings.audio = c.settings.audio || {};
+  c.settings.transform = c.settings.transform || { enabled: false };
+  c.settings.filters = c.settings.filters || [];
+  if (c.kind === 'browser') c.browser = { ...Object.fromEntries(BROWSER_FIELDS.map((f) => [f.key, f.def])), ...(c.browser || {}) };
+  if (c.kind === 'text') c.text = { ...Object.fromEntries(TEXT_FIELDS.map((f) => [f.key, f.def])), ...(c.text || {}) };
+  if (c.kind === 'countdown') c.countdown = { ...Object.fromEntries(COUNTDOWN_FIELDS.map((f) => [f.key, f.def])), ...(c.countdown || {}) };
+  if (c.kind === 'mpv') c.mpv = { ...Object.fromEntries(MPV_FIELDS.map((f) => [f.key, f.def])), ...(c.mpv || {}) };
+  const allFolders = c.kind === 'video' ? videoFolders(files) : [];
+  if (c.kind === 'video') {
+    const first = !c.video;
+    c.video = normalizeVideo(c.video || {});
+    if (first) {
+      // first guesses: a "Commercials" / "Ads" folder for ads, a show/movie folder for the programme
+      c.video.adsFolder = allFolders.find((p) => /commercial|advert|\bads?\b|promo/i.test(lastPart(p))) || '';
+      c.video.folder = allFolders.find((p) => p !== c.video.adsFolder && /tv|show|movie|film|series/i.test(lastPart(p))) || '';
+      if (c.video.folder && (!c.name || c.name === 'Video')) c.name = lastPart(c.video.folder);
+    }
+  }
+  let end = c.start + c.duration;
+  const isTemplate = kind === 'template';
+
+  const body = el('div', { class: 'modal-body' });
+  const errorEl = el('p', { class: 'error' });
+  const kindTitle = { browser: 'browser', text: 'text', countdown: 'countdown', show: 'show/hide', mpv: 'MPV', video: 'video' }[c.kind] || 'media';
+  const title = mode === 'edit' ? (isTemplate ? 'Template instance' : 'Edit instance') : (isTemplate ? 'Add template instance' : `Add ${kindTitle} instance`);
+  const subtitle = isTemplate ? c.template?.name
+    : c.kind === 'browser' ? 'Browser source'
+      : c.kind === 'text' ? 'Text source'
+        : c.kind === 'countdown' ? 'Countdown on a Text source'
+        : c.kind === 'mpv' ? 'mpv Media source — URL (YouTube, stream) or file'
+        : c.kind === 'video' ? 'Videos from a folder, with optional commercials, inside this card’s time'
+          : c.kind === 'show' ? 'Shows the source while the pin is inside the card'
+            : `${c.media?.name || ''}${c.media?.mode && c.media.mode !== 'file' ? ' (folder)' : ''}`;
+
+  const modal = el('div', { class: 'modal-backdrop', onpointerdown: (e) => { if (e.target === modal) closeModal(); } },
+    el('div', { class: 'modal', role: 'dialog' },
+      el('header', { class: 'modal-head' }, el('h2', {}, title), el('span', { class: 'sub' }, subtitle), el('button', { class: 'btn round close', onclick: closeModal, title: 'Close' }, '×')),
+      body,
+      el('footer', { class: 'modal-foot' }, errorEl, el('button', { class: 'btn ghost', onclick: closeModal }, 'Cancel'), el('button', { class: 'btn primary', onclick: submit }, mode === 'edit' ? 'Apply' : 'Add instance')),
+    ));
+
+  function layerOf() { return layers.find((l) => l.id === c.layerId); }
+  let endInput = null;
+  const setEnd = (t) => { end = Math.round(t); if (endInput) endInput.value = toLocalInput(end); };
+
+  function render() {
+    body.innerHTML = '';
+    const layer = layerOf();
+    const asp = aspects(c);
+
+    // --- instance
+    const instFields = [];
+    if (!isTemplate) instFields.push(fieldInput({ key: 'name', label: 'Name', type: 'text', wide: true }, c.name, (v) => { c.name = v; }));
+    if (!isTemplate && !lockLayer) {
+      const candidates = c.kind === 'browser' ? layers.filter(isBrowserLayer) : (c.kind === 'text' || c.kind === 'countdown') ? layers.filter(isTextLayer) : c.kind === 'mpv' ? layers.filter(isMpvLayer) : c.kind === 'video' ? layers.filter(isVideoBlockLayer) : layers;
+      const sel = el('select');
+      for (const l of candidates) sel.append(el('option', { value: l.id }, `${l.sourceName}  (${(l.inputKind || 'source').replace(/_source.*/, '')})`));
+      if (!candidates.find((l) => l.id === c.layerId)) c.layerId = candidates[0]?.id;
+      sel.value = c.layerId || '';
+      sel.addEventListener('change', () => { c.layerId = sel.value; render(); });
+      instFields.push(el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, 'Layer (OBS source)'), sel));
+      if (!candidates.length) instFields.push(el('p', { class: 'hint bad' }, c.kind === 'browser' ? 'The scene has no Browser Source. Add one in OBS and press Sync.' : (c.kind === 'text' || c.kind === 'countdown') ? 'The scene has no Text source. Add one in OBS and press Sync.' : c.kind === 'mpv' ? 'The scene has no mpv Media source. Add one in OBS (obs-mpv plugin) and press Sync.' : c.kind === 'video' ? 'The scene has no Media Source or VLC Source. Add one in OBS and press Sync.' : 'No layers. Press Sync first.'));
+    }
+    if (kind === 'folder' || (c.media && c.media.mode !== 'file' && c.kind !== 'browser')) {
+      const list = instanceFiles(files, c.media);
+      instFields.push(fieldInput({ key: 'mode', label: 'Playback mode', type: 'select', options: [['sequence', 'Sequence — next episode each occurrence'], ['random', 'Random — random file each occurrence']], wide: true }, c.media.mode, (v) => { c.media.mode = v; render(); }));
+      if (c.media.mode === 'sequence') {
+        // every file in play order (season folders included), with its episode number
+        const base = String(c.media.path || '').replace(/[\\/]+$/, '').length + 1;
+        const opts = list.map((f, i) => {
+          const rel = f.path.slice(base);
+          const ep = epLabel(rel);
+          return [String(i), `${i + 1}. ${ep ? `${ep} · ` : ''}${rel}`];
+        });
+        if (!opts.length) opts.push(['0', '1. (no files found yet)']);
+        const startVal = String(Math.min(c.media.startIndex || 0, Math.max(0, list.length - 1)));
+        instFields.push(fieldInput({ key: 'startIndex', label: 'Start at episode', type: 'select', options: opts, wide: true }, startVal, (v) => { c.media.startIndex = Math.max(0, +v || 0); }));
+      }
+      instFields.push(el('p', { class: 'hint wide' }, `${list.length} playable file${list.length === 1 ? '' : 's'} in this folder${list.length ? ` — first: ${list[0].relative || list[0].name}` : ''}.`));
+    }
+    body.append(section('Instance', true, ...instFields));
+
+    // --- schedule
+    const startF = fieldInput({ key: 'start', label: 'Start', type: 'datetime' }, toLocalInput(c.start), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) { const dur = end - c.start; c.start = t; end = t + dur; endF.querySelector('input').value = toLocalInput(end); } });
+    const endF = fieldInput({ key: 'end', label: 'End', type: 'datetime' }, toLocalInput(end), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) end = t; });
+    endInput = endF.querySelector('input');
+    const schedFields = [startF, endF];
+    const hasSeek = isTemplate || (c.kind !== 'browser' && c.kind !== 'text' && c.kind !== 'countdown' && c.kind !== 'show' && c.kind !== 'video' && c.media?.type !== 'image');
+    if (hasSeek) schedFields.push(fieldInput({ key: 'seek', label: isTemplate ? 'Seek into template (h:mm:ss)' : 'Seek (h:mm:ss)', type: 'text', placeholder: '0:00:00' }, fmtSeek(c.offset), (v) => { c.offset = parseSeek(v); }));
+    body.append(section('Schedule', true, ...schedFields));
+
+    // --- repeat
+    const r = c.repeat;
+    const ends = r.until ? 'until' : r.count ? 'count' : 'never';
+    const repFields = [fieldInput({ key: 'rtype', label: 'Repeat', type: 'select', options: [['none', 'Does not repeat'], ['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['yearly', 'Yearly']] }, r.type, (v) => { c.repeat = normalizeRepeat({ ...r, type: v, days: r.days || [new Date(c.start).getDay()] }); render(); })];
+    if (r.type === 'weekly') repFields.push(fieldInput({ key: 'days', label: 'On days', type: 'weekdays' }, r.days || [new Date(c.start).getDay()], (v) => { c.repeat.days = v; }));
+    if (r.type !== 'none') {
+      repFields.push(fieldInput({ key: 'ends', label: 'Ends', type: 'select', options: [['never', 'Never'], ['until', 'On date'], ['count', 'After N occurrences']] }, ends, (v) => { c.repeat.until = v === 'until' ? (r.until || c.start + 7 * 86400000) : null; c.repeat.count = v === 'count' ? (r.count || 2) : null; render(); }));
+      if (ends === 'until') repFields.push(fieldInput({ key: 'until', label: 'Until', type: 'datetime' }, toLocalInput(r.until), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) c.repeat.until = t; }));
+      if (ends === 'count') repFields.push(fieldInput({ key: 'count', label: 'Occurrences', type: 'number', min: 1, max: 100000 }, r.count, (v) => { c.repeat.count = v; }));
+    }
+    body.append(section('Repeat', r.type !== 'none', ...repFields));
+
+    if (isTemplate) return;
+
+    if (c.kind === 'video') body.append(videoSection(), overlaySection());
+
+    // --- OBS source settings
+    if (c.kind === 'browser') {
+      body.append(section('Browser source', true, ...BROWSER_FIELDS.map((f) => fieldInput(f, c.browser[f.key], (v) => { c.browser[f.key] = v; }))));
+    } else if (c.kind === 'text') {
+      body.append(section('Text source', true, ...TEXT_FIELDS.map((f) => fieldInput(f, c.text[f.key], (v) => { c.text[f.key] = v; }))));
+    } else if (c.kind === 'countdown') {
+      const preview = el('p', { class: 'hint wide' });
+      const showPreview = () => {
+        const ms = parseCountdown(c.countdown.from);
+        preview.className = 'hint wide' + (Number.isFinite(ms) ? '' : ' bad');
+        preview.textContent = Number.isFinite(ms)
+          ? `Shows ${formatCountdown(ms, displayFormat(c.countdown))} → ${formatCountdown(0, displayFormat(c.countdown))}. The card's End is set to match; a longer card holds at ${formatCountdown(0, displayFormat(c.countdown))}.`
+          : 'Type a time like 1:30:00, 05:00 or 45.';
+      };
+      const fields = COUNTDOWN_FIELDS.map((f) => fieldInput(f, c.countdown[f.key], (v) => {
+        c.countdown[f.key] = v;
+        if (f.key === 'from') {
+          // keep the card as long as the countdown
+          const ms = parseCountdown(v);
+          if (Number.isFinite(ms)) { end = c.start + ms; endF.querySelector('input').value = toLocalInput(end); }
+        }
+        showPreview();
+      }));
+      showPreview();
+      body.append(section('Countdown', true, ...fields, preview));
+    } else if (c.kind === 'mpv') {
+      body.append(...mpvSections());
+    } else if (c.kind === 'show') {
+      body.append(section('Source', false, el('p', { class: 'hint' }, `${layer?.sourceName || 'The source'} is shown while the pin is inside this card and hidden otherwise. Nothing else is changed.`)));
+    } else {
+      const k = kindOf(layer?.inputKind);
+      const spec = SOURCE_SETTINGS[k];
+      if (spec) {
+        body.append(section(`${layer.sourceName} settings (${k.replace(/_source/, '').replace('ffmpeg', 'Media Source')})`, false,
+          ...spec.map((f) => fieldInput(f, c.settings.source[f.key] ?? f.def, (v) => { c.settings.source[f.key] = v; }))));
+      } else if (layer) {
+        body.append(section('Source settings', false, el('p', { class: 'hint' }, `No extra settings for ${layer.inputKind || 'this source type'}; the file will be assigned and the source enabled.`)));
+      }
+    }
+
+    // --- audio
+    if (asp.audio) {
+      body.append(section('Audio', false, ...AUDIO_FIELDS.map((f) => fieldInput(f, c.settings.audio[f.key] ?? f.def, (v) => { c.settings.audio[f.key] = v; }))));
+    }
+
+    // --- filters
+    const byId = new Map(c.settings.filters.map((f) => [f.id, f]));
+    const renderFilter = (spec) => {
+      const existing = byId.get(spec.id);
+      const state = existing || { id: spec.id, kind: spec.kind, enabled: false, settings: Object.fromEntries(spec.params.map((p) => [p.key, p.def])) };
+      if (!existing) { c.settings.filters.push(state); byId.set(spec.id, state); }
+      const paramsWrap = el('div', { class: 'fparams' + (state.enabled ? '' : ' hidden') });
+      for (const p of spec.params) paramsWrap.append(fieldInput({ ...p, type: p.type || 'number' }, state.settings[p.key] ?? p.def, (v) => { state.settings[p.key] = v; }));
+      const toggle = fieldInput({ label: spec.label, type: 'checkbox' }, state.enabled, (v) => { state.enabled = v; paramsWrap.classList.toggle('hidden', !v); });
+      return el('div', { class: 'filter' }, toggle, paramsWrap);
+    };
+    const videoFilters = FILTERS.filter((f) => f.media === 'video');
+    const audioFilters = FILTERS.filter((f) => f.media === 'audio');
+    const anyOn = (list) => list.some((f) => byId.get(f.id)?.enabled);
+    if (asp.video) body.append(section('Video filters', anyOn(videoFilters), ...videoFilters.map(renderFilter)));
+    if (asp.audio) body.append(section('Audio filters', anyOn(audioFilters), ...audioFilters.map(renderFilter)));
+
+    // --- transform
+    const t = c.settings.transform;
+    const tFields = el('div', { class: 'grid' + (t.enabled ? '' : ' hidden') }, ...TRANSFORM_FIELDS.map((f) => fieldInput(f, t[f.key] ?? f.def, (v) => { t[f.key] = v; })));
+    body.append(section('Transform', !!t.enabled, fieldInput({ label: 'Override position / scale / crop for this instance', type: 'checkbox' }, t.enabled, (v) => { t.enabled = v; tFields.classList.toggle('hidden', !v); }), tFields));
+  }
+
+  // --- video block: folder, order, commercials, breaks + a live preview of the plan
+  function videoSection() {
+    const v = c.video;
+    const roots = [...new Set(files.map((f) => f.root).filter(Boolean))];
+    const folderSelect = (label, value, onChange) => {
+      const sel = el('select');
+      sel.append(el('option', { value: '' }, '— choose a folder —'));
+      for (const p of allFolders) sel.append(el('option', { value: p }, folderLabel(p, roots)));
+      sel.value = value || '';
+      sel.addEventListener('change', () => onChange(sel.value));
+      return el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, label), sel);
+    };
+    const preview = el('p', { class: 'hint wide' });
+    const showPreview = () => {
+      const dur = end - c.start;
+      if (!v.folder || !(dur > 0)) { preview.className = 'hint wide bad'; preview.textContent = !v.folder ? 'Choose the folder to play from.' : 'Set an End after the Start.'; return; }
+      const plan = planVideo({ ...c, video: { ...v }, duration: dur }, 0, files);
+      const lines = [];
+      if (plan.programs.length) {
+        const progTime = plan.segments.filter((s) => s.role === 'program').reduce((t, s) => t + (s.end - s.start), 0);
+        const names = plan.programs.map((f) => f.name);
+        if (names.length > 1) lines.push(`First occurrence plays ${names.length} random videos (${fmtShort(progTime)} on air): ${names.join(', ')}.`);
+        else lines.push(`First occurrence plays video ${plan.episode} of ${plan.total}${plan.episodeLabel ? ` (${plan.episodeLabel})` : ''}: ${names[0]} (${fmtShort(progTime)} on air).`);
+        if (plan.adCount) {
+          const after = plan.segments.at(-1)?.role === 'ad' && plan.mode !== 'within_only';
+          lines.push(`${plan.adCount} commercial${plan.adCount === 1 ? '' : 's'} (${fmtShort(plan.adTime)})${plan.breakCount ? ` in ${plan.breakCount} break${plan.breakCount === 1 ? '' : 's'} within` : ''}${after ? (plan.breakCount ? ' and after' : ' after') : ''}${plan.bumperCount ? `, ${plan.bumperCount} bumper${plan.bumperCount === 1 ? '' : 's'}` : ''}.`);
+        }
+        const last = plan.segments.filter((s) => s.role === 'program').at(-1);
+        const lastLeft = last ? last.fileDuration - last.seek - (last.end - last.start) : 0;
+        if (lastLeft > 1000) lines.push(`${last.name} is cut ${fmtShort(lastLeft)} before its end to fit the card.`);
+      }
+      lines.push(...plan.warnings);
+      preview.className = 'hint wide' + (plan.warnings.length ? ' bad' : '');
+      preview.textContent = lines.join(' ');
+    };
+    const set = (k, rerender = false) => (val) => { v[k] = val; if (rerender) render(); else showPreview(); };
+    const { programs } = videoSources(v, files);
+    const fields = [
+      folderSelect('Video folder (e.g. TV Shows, Movies)', v.folder, (p) => {
+        const auto = !c.name || c.name === 'Video' || c.name === lastPart(v.folder);
+        v.folder = p;
+        if (auto) c.name = p ? lastPart(p) : 'Video';
+        render();
+      }),
+      fieldInput({ key: 'order', label: 'Order within the time frame', type: 'select', options: [['sequential', 'Sequential — next episode each occurrence (S01E01, S01E02 …)'], ['random', 'Random — random videos each occurrence']], wide: true }, v.order, set('order', true)),
+    ];
+    if (v.order === 'sequential') {
+      // every video in play order (season folders included), labelled with its episode number
+      const base = (v.folder || '').replace(/[\\/]+$/, '').length + 1;
+      const opts = programs.map((f, i) => {
+        const rel = f.path.slice(base);
+        const ep = episodeLabel(rel);
+        return [String(i), `${i + 1}. ${ep ? `${ep} · ` : ''}${rel}`];
+      });
+      if (!opts.length) opts.push(['0', '1. (no videos found yet)']);
+      const startVal = String(Math.min(v.startIndex, Math.max(0, programs.length - 1)));
+      fields.push(fieldInput({ key: 'startIndex', label: 'Start at episode', type: 'select', options: opts, wide: true }, startVal, (val) => { v.startIndex = Math.max(0, +val || 0); showPreview(); }));
+    }
+    fields.push(fieldInput({ key: 'commercials', label: 'Commercials', type: 'select', options: COMMERCIAL_OPTIONS, wide: true }, v.commercials, set('commercials', true)));
+    if (v.commercials !== 'none') {
+      fields.push(folderSelect('Commercials folder (picked at random)', v.adsFolder, set('adsFolder')));
+      // bumpers: any video file in the media folders
+      const videoFiles = files.filter((f) => f.type === 'video').sort((a, b) => String(a.relative || a.name).localeCompare(String(b.relative || b.name), undefined, { numeric: true }));
+      const fileSelect = (label, value, onChange) => {
+        const sel = el('select');
+        sel.append(el('option', { value: '' }, '— none —'));
+        for (const f of videoFiles) sel.append(el('option', { value: f.path }, `${f.relative || f.name}${f.duration ? ` (${fmtShort(f.duration)})` : ''}`));
+        if (value && !videoFiles.some((f) => f.path === value)) sel.append(el('option', { value }, `${lastPart(value)} (missing)`));
+        sel.value = value || '';
+        sel.addEventListener('change', () => onChange(sel.value));
+        return el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, label), sel);
+      };
+      fields.push(fileSelect('Bumper before commercials (going to break)', v.bumperOut, set('bumperOut')));
+      if (v.commercials !== 'after_only') fields.push(fileSelect('Bumper coming back from break', v.bumperIn, set('bumperIn')));
+      if (v.commercials === 'within_only' || v.commercials === 'both') {
+        fields.push(fieldInput({ key: 'breaks', label: 'Breaks within each video', type: 'number', min: 0, max: 20 }, v.breaks, (val) => { v.breaks = Math.max(0, Math.min(20, Math.floor(val ?? 0))); showPreview(); }));
+      }
+      if (v.commercials === 'both' || v.order === 'random') {
+        fields.push(fieldInput({ key: 'breakLength', label: 'Length of each break (m:ss)', type: 'text', placeholder: '2:00' }, fmtShort(v.breakLength), (val) => { const ms = parseShort(val); if (Number.isFinite(ms) && ms >= 5000) { v.breakLength = ms; showPreview(); } }));
+      }
+      fields.push(el('p', { class: 'hint wide' }, v.order === 'random' ? (
+        v.commercials === 'within_only' ? 'As many random videos as fit play, each with the breaks above inside it; time left over makes the breaks a little longer.'
+          : v.commercials === 'after_only' ? 'As many random videos as fit play, each followed by a break of the length above; time left over goes to the last break.'
+            : 'As many random videos as fit play, each with the breaks above inside it and one after it; time left over goes to the last break.')
+        : v.commercials === 'within_only' ? 'Whole videos that fit play with breaks evenly spaced inside them; the time left is shared by the breaks.'
+        : v.commercials === 'after_only' ? 'Whole videos that fit play first; commercials fill the rest of the card.'
+          : 'Breaks of the length above play inside each video; whatever time is left plays as commercials after.'));
+    }
+    if (v.order === 'random' && v.commercials === 'none') fields.push(el('p', { class: 'hint wide' }, 'As many random videos as fit play back to back; the layer is empty for whatever time is left.'));
+    showPreview();
+    // keep the preview in step with the Start / End fields
+    for (const inp of body.querySelectorAll('input[type="datetime-local"]')) inp.addEventListener('input', showPreview);
+    return section('Video', true, ...fields, preview);
+  }
+
+  // --- MPV: URL, Fetch info, and playlist mode (one card per song)
+  const isPlaylistMode = () => c.mpv.kind === 'playlist' && Array.isArray(c.mpv.items) && c.mpv.split !== false;
+  // End follows what yt-dlp reported plus the load allowance.
+  function mpvEnd() {
+    const m = c.mpv;
+    if (isPlaylistMode()) { if (m.items.length) setEnd(c.start + playlistLength(m.items, m)); return; }
+    if (m.duration) setEnd(c.start + m.duration + loadPadMs(m) * Math.max(1, m.kind === 'playlist' ? Number(m.entries) || 1 : 1));
+  }
+  // yt-dlp's flat playlist listing sometimes lacks a length: ask per song.
+  let filling = false;
+  async function fillMissingLengths(onUpdate) {
+    if (filling) return;
+    filling = true;
+    try {
+      for (const it of [...(c.mpv.items || [])]) {
+        if (it.duration || it.lookedUp || !(c.mpv.items || []).includes(it)) continue;
+        it.lookedUp = true;
+        try {
+          const r = await api.mpvProbe(it.url);
+          if (r.duration) it.duration = r.duration;
+          if (!it.title && r.title) it.title = r.title;
+          if (!it.artist && r.artist) it.artist = r.artist;
+        } catch (err) { it.error = err.message || 'yt-dlp could not read it'; }   // e.g. an offline live stream
+        if (!modal.isConnected) return;   // modal closed meanwhile
+        onUpdate();
+      }
+    } finally { filling = false; }
+  }
+
+  function mpvSections() {
+    const m = c.mpv;
+    const info = el('p', { class: 'hint wide' });
+    const fetchBtn = el('button', { class: 'btn small', type: 'button' }, 'Fetch info');
+    fetchBtn.onclick = async () => {
+      fetchBtn.disabled = true; info.textContent = 'Asking yt-dlp…'; info.className = 'hint wide';
+      try {
+        const r = await api.mpvProbe(m.url);
+        m.kind = r.kind;
+        m.entries = r.entries;
+        m.duration = r.duration;
+        if (r.kind === 'playlist') {
+          // playlist mode: every song becomes its own card
+          m.playlistTitle = r.title;
+          m.items = (r.items || []).map((it) => ({ url: it.url, title: it.title || '', artist: it.artist || '', duration: it.duration || null }));
+          m.split = true;
+          if (!c.name || c.name === 'MPV') c.name = r.title || c.name;
+        } else {
+          delete m.items;
+          m.title = r.title || m.title;
+          m.artist = r.artist || m.artist;
+          if (!c.name || c.name === 'MPV') c.name = r.artist && r.title ? `${r.artist} - ${r.title}` : (r.title || c.name);
+        }
+        mpvEnd();
+        render();
+      } catch (err) {
+        info.textContent = err.message; info.className = 'hint wide bad'; fetchBtn.disabled = false;
+      }
+    };
+    const playlist = isPlaylistMode();
+    const fields = MPV_FIELDS.filter((f) => !(playlist && MPV_SINGLE_ONLY.has(f.key))).map((f) => fieldInput(f, m[f.key], (v) => {
+      m[f.key] = v;
+      if (f.key === 'url' && m.items) {
+        // a new URL: the fetched playlist no longer applies, fetch again
+        delete m.items; m.kind = 'video'; m.duration = null;
+        render();
+        const box = [...body.querySelectorAll('input')].find((i) => i.value === v);
+        if (box) { box.focus(); box.setSelectionRange(v.length, v.length); }
+      }
+      if (f.key === 'loadPadSec') { mpvEnd(); if (playlist) renderPills(); }
+    }));
+    const tail = [];
+    if (m.kind === 'playlist' && Array.isArray(m.items)) {
+      tail.push(fieldInput({ label: 'Playlist mode: one card per song (reorder or remove them here or on the timeline)', type: 'checkbox' }, m.split !== false, (v) => { m.split = v; mpvEnd(); render(); }));
+    }
+    if (!playlist) {
+      tail.push(el('p', { class: 'hint wide' }, m.kind === 'playlist'
+        ? `Playlist with ${m.entries || '?'} videos, played by mpv as one card.${m.duration ? ` Length ${fmtSeek(m.duration)} + load allowance.` : ''}`
+        : m.duration ? `Length from yt-dlp: ${fmtSeek(m.duration)} + ${loadPadMs(m) / 1000} s load allowance (applied to End).` : 'Press “Fetch info” to fill title, artist and the real length from yt-dlp. A playlist URL switches to playlist mode.'));
+    }
+    const out = [section('mpv Media source', true, ...fields, el('div', { class: 'field wide' }, fetchBtn), info, ...tail)];
+    if (playlist) out.push(section(`Playlist${m.playlistTitle ? ` — ${m.playlistTitle}` : ''}`, true, pillList()));
+    return out;
+  }
+
+  // The playlist's songs as pills: drag (or ↑ ↓) to reorder, × to remove,
+  // title and artist editable (they feed the music captions).
+  let pillWrap = null, pillSummary = null;
+  function pillList() {
+    pillWrap = el('div', { class: 'mpv-pills' });
+    pillSummary = el('p', { class: 'hint' });
+    renderPills();
+    fillMissingLengths(() => { mpvEnd(); renderPills(); });
+    return el('div', { class: 'wide' }, pillSummary, pillWrap);
+  }
+  function renderPills() {
+    if (!pillWrap) return;
+    const m = c.mpv;
+    const items = m.items;
+    const act = document.activeElement;
+    const focus = act && pillWrap.contains(act) && act.tagName === 'INPUT'
+      ? { row: [...pillWrap.children].indexOf(act.closest('.mpv-pill')), field: act.placeholder, at: act.selectionStart } : null;
+    pillWrap.innerHTML = '';
+    let dragFrom = null;
+    const move = (from, to) => {
+      if (from == null || from === to || from < 0 || to < 0 || from >= items.length || to >= items.length) return;
+      const [it] = items.splice(from, 1);
+      items.splice(to, 0, it);
+      mpvEnd(); renderPills();
+    };
+    items.forEach((it, i) => {
+      const row = el('div', { class: 'mpv-pill' + (it.error ? ' bad' : ''), title: it.error ? `yt-dlp: ${it.error} — this one will probably not play; remove it with ×` : '' });
+      const grip = el('span', { class: 'grip', title: 'Drag to reorder' }, '⠿');
+      grip.addEventListener('pointerdown', () => { row.draggable = true; });
+      grip.addEventListener('pointerup', () => { row.draggable = false; });
+      row.addEventListener('dragstart', (e) => { dragFrom = i; row.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(i)); });
+      row.addEventListener('dragend', () => { row.draggable = false; row.classList.remove('dragging'); });
+      row.addEventListener('dragover', (e) => { if (dragFrom == null) return; e.preventDefault(); row.classList.add('over'); });
+      row.addEventListener('dragleave', () => row.classList.remove('over'));
+      row.addEventListener('drop', (e) => { e.preventDefault(); e.stopPropagation(); const from = dragFrom; dragFrom = null; move(from, i); });
+      const titleIn = el('input', { type: 'text', placeholder: 'Title', title: 'Title' });
+      titleIn.value = it.title || '';
+      titleIn.addEventListener('input', () => { it.title = titleIn.value; });
+      const artistIn = el('input', { type: 'text', placeholder: 'Artist', title: 'Artist' });
+      artistIn.value = it.artist || '';
+      artistIn.addEventListener('input', () => { it.artist = artistIn.value; });
+      const len = el('span', { class: 'len', title: it.duration ? 'Length from yt-dlp (the card adds the load allowance)' : 'Length unknown' }, it.duration ? fmtSeek(it.duration) : it.error ? '⚠' : (it.lookedUp ? '?' : '…'));
+      const btn = (label, tip, fn, disabled) => { const b = el('button', { class: 'btn small ghost', type: 'button', title: tip }, label); b.disabled = !!disabled; b.onclick = fn; return b; };
+      row.append(grip, el('span', { class: 'num' }, String(i + 1)), titleIn, artistIn, len,
+        btn('↑', 'Move up', () => move(i, i - 1), i === 0),
+        btn('↓', 'Move down', () => move(i, i + 1), i === items.length - 1),
+        btn('×', 'Remove from the playlist', () => { items.splice(i, 1); mpvEnd(); renderPills(); }));
+      pillWrap.append(row);
+    });
+    if (focus && pillWrap.children[focus.row]) {
+      const inp = [...pillWrap.children[focus.row].querySelectorAll('input')].find((i) => i.placeholder === focus.field);
+      if (inp) { inp.focus(); if (focus.at != null) inp.setSelectionRange(focus.at, focus.at); }
+    }
+    const unknown = items.filter((it) => !it.duration).length;
+    const broken = items.filter((it) => it.error).length;
+    pillSummary.className = 'hint' + (items.length ? '' : ' bad');
+    pillSummary.textContent = items.length
+      ? `${items.length} song${items.length === 1 ? '' : 's'} → ${items.length} cards back to back, ${fmtSeek(playlistLength(items, m))} in all (each card = song + ${loadPadMs(m) / 1000} s load allowance).${unknown ? ` ${unknown} without a known length use ${fmtSeek(mpvCardLength(null, { loadPadSec: 0 }))}.` : ''}${broken ? ` ⚠ ${broken} could not be read by yt-dlp (offline / unavailable) — hover it, and remove it with ×.` : ''}`
+      : 'No songs left. Fetch the playlist again, or turn playlist mode off.';
+  }
+
+  // --- on-screen graphics: bug, programme title / subtitle, ads label
+  function overlaySection() {
+    const v = c.video;
+    v.overlay = normalizeOverlay(v.overlay);
+    const o = v.overlay;
+    const names = layers.map((l) => l.sourceName);
+    const sourceSelect = (label, key) => {
+      const sel = el('select');
+      sel.append(el('option', { value: '' }, '— none —'));
+      for (const n of names) sel.append(el('option', { value: n }, n));
+      if (o[key] && !names.includes(o[key])) sel.append(el('option', { value: o[key] }, `${o[key]} (not in scene)`));
+      sel.value = o[key] || '';
+      sel.addEventListener('change', () => { o[key] = sel.value; showPreview(); });
+      return el('div', { class: 'field' }, el('span', { class: 'flabel' }, label), sel);
+    };
+    const tpl = (label, key, placeholder) => fieldInput({ key, label, type: 'text', placeholder, wide: true }, o[key], (val) => { o[key] = val; showPreview(); });
+    const preview = el('p', { class: 'hint wide' });
+    const showPreview = () => {
+      const dur = end - c.start;
+      if (!v.folder || !(dur > 0)) { preview.textContent = ''; return; }
+      const draft = { ...c, video: { ...v, overlay: { ...o, enabled: true } }, duration: dur };
+      const plan = planVideo(draft, 0, files);
+      const prog = plan.segments.find((s) => s.role === 'program');
+      const ad = plan.segments.find((s) => s.role === 'ad');
+      const lines = [];
+      if (prog) {
+        const st = overlayAt(draft, plan, prog.start);
+        const shown = (name) => (st[name]?.text ? `"${st[name].text}"` : '(empty template — stays hidden)');
+        lines.push(`Programme → title: ${shown(o.titleSource)}, subtitle: ${shown(o.subtitleSource)}.`);
+      }
+      if (ad) lines.push(`Commercials → ads label: "${overlayAt(draft, plan, ad.start)[o.adsLabelSource]?.text ?? ''}".`);
+      const missing = [o.bugSource, o.titleSource, o.subtitleSource, o.adsLabelSource].filter((n) => n && !names.includes(n));
+      if (missing.length) lines.push(`Not in the scene: ${missing.join(', ')} (add them in OBS and press Sync).`);
+      preview.className = 'hint wide' + (missing.length ? ' bad' : '');
+      preview.textContent = lines.join(' ');
+    };
+    const fields = el('div', { class: 'grid' + (o.enabled ? '' : ' hidden') },
+      sourceSelect('Bug source (shown during the programme)', 'bugSource'),
+      (() => {
+        // the bug image: any image from the media folders, or a full path typed in
+        const listId = `bugfiles-${Math.random().toString(36).slice(2)}`;
+        const list = el('datalist', { id: listId });
+        for (const f of files.filter((x) => x.type === 'image').sort((a, b) => String(a.relative || a.name).localeCompare(String(b.relative || b.name), undefined, { numeric: true }))) {
+          list.append(el('option', { value: f.path }, f.relative || f.name));
+        }
+        const inp = el('input', { type: 'text', list: listId, placeholder: 'Pick a png from the media folders, or type a full path' });
+        inp.value = o.bugFile || '';
+        inp.addEventListener('input', () => { o.bugFile = inp.value.trim().replace(/^"|"$/g, ''); });
+        return el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, 'Bug image (empty = keep the image set in OBS)'), inp, list);
+      })(),
+      sourceSelect('Programme title text source', 'titleSource'),
+      sourceSelect('Programme subtitle text source', 'subtitleSource'),
+      sourceSelect('Ads label text source', 'adsLabelSource'),
+      tpl('Title template', 'titleTemplate', '{title}'),
+      tpl('Subtitle template', 'subtitleTemplate', '{episode} · {episode_title} · {year}'),
+      fieldInput({ key: 'titleFont', label: 'Title font (empty = keep OBS font)', type: 'text', placeholder: 'Tw Cen MT Std SemiBold' }, o.titleFont, (val) => { o.titleFont = val.trim(); }),
+      fieldInput({ key: 'titleSize', label: 'Title size', type: 'number', min: 1 }, o.titleSize, (val) => { if (val > 0) o.titleSize = Math.round(val); }),
+      fieldInput({ key: 'subtitleFont', label: 'Subtitle font (empty = keep OBS font)', type: 'text', placeholder: 'Tw Cen MT Std SemiBold' }, o.subtitleFont, (val) => { o.subtitleFont = val.trim(); }),
+      fieldInput({ key: 'subtitleSize', label: 'Subtitle size', type: 'number', min: 1 }, o.subtitleSize, (val) => { if (val > 0) o.subtitleSize = Math.round(val); }),
+      fieldInput({ key: 'titleHoldSec', label: 'Show titles for (seconds, 0 = always)', type: 'number', min: 0 }, o.titleHoldSec, (val) => { o.titleHoldSec = Math.max(0, Number(val) || 0); }),
+      tpl('Ads label template', 'adsLabelTemplate', '{title} will be right back · {remaining}'),
+      el('p', { class: 'hint wide' }, 'Placeholders: {title} {show} {episode} {season} {ep} {episode_title} {year} {name} {folder} {part}. Ads label also: {ad_name} {ad_number} {ad_count} {remaining} (time left in the break). Separators next to empty values are dropped, so one template works for shows and movies.'),
+      preview);
+    showPreview();
+    return section('On-screen graphics', o.enabled,
+      fieldInput({ label: 'Show a bug and programme titles (not over commercials or bumpers), and the ads label during commercials', type: 'checkbox' }, o.enabled, (val) => { o.enabled = val; fields.classList.toggle('hidden', !val); }),
+      fields);
+  }
+
+  function submit() {
+    errorEl.textContent = '';
+    if (!Number.isFinite(c.start) || !Number.isFinite(end)) { errorEl.textContent = 'Start and end must be valid dates.'; return; }
+    if (end <= c.start) { errorEl.textContent = 'End must be after start.'; return; }
+    if (!Number.isFinite(c.offset)) { errorEl.textContent = 'Seek must look like h:mm:ss.'; return; }
+    if (!isTemplate && !layers.find((l) => l.id === c.layerId)) { errorEl.textContent = 'Pick a layer.'; return; }
+    if (c.kind === 'browser' && !/^\w+:\/\//.test(c.browser.url || '')) { errorEl.textContent = 'Enter a full URL (https://…).'; return; }
+    if (c.kind === 'text' && !(c.text.text || '').trim()) { errorEl.textContent = 'Enter the text to show.'; return; }
+    if (c.kind === 'countdown' && !Number.isFinite(parseCountdown(c.countdown.from))) { errorEl.textContent = 'Count down from must look like HH:MM:SS, MM:SS or SS.'; return; }
+    if (c.kind === 'mpv' && !(c.mpv.url || '').trim()) { errorEl.textContent = 'Enter a URL or file path to play.'; return; }
+    if (c.kind === 'mpv' && isPlaylistMode() && !c.mpv.items.length) { errorEl.textContent = 'The playlist has no songs left. Fetch it again or turn playlist mode off.'; return; }
+    if (c.kind === 'mpv' && !c.name) c.name = c.mpv.title || c.mpv.url;
+    if (c.kind === 'video') {
+      if (!c.video.folder) { errorEl.textContent = 'Choose the folder to play videos from.'; return; }
+      if (c.video.commercials !== 'none' && !c.video.adsFolder) { errorEl.textContent = 'Choose the commercials folder (or set Commercials to None).'; return; }
+      c.video = normalizeVideo(c.video);
+      if (!c.name) c.name = lastPart(c.video.folder);
+    }
+    if (c.media?.mode === 'sequence') {
+      const r = c.repeat;
+      if (r.type === 'none' || (r.count != null && r.count < 2)) { errorEl.textContent = 'Sequencing needs at least two occurrences — set a repeat rule.'; return; }
+    }
+    if (c.repeat.type === 'weekly' && !(c.repeat.days || []).length) { errorEl.textContent = 'Pick at least one weekday.'; return; }
+    c.duration = end - c.start;
+    c.repeat = normalizeRepeat(c.repeat);
+    if (c.settings) c.settings.filters = (c.settings.filters || []).filter((f) => f.enabled);
+    // playlist mode: hand over one card per song instead of the playlist card
+    const cards = c.kind === 'mpv' && isPlaylistMode() ? expandMpvPlaylist({ ...c, mpv: { ...c.mpv, items: c.mpv.items.map(({ lookedUp, error, ...it }) => it) } }, newId) : null;
+    closeModal();
+    opts.onSubmit?.(c, cards ? { cards } : undefined);
+  }
+
+  render();
+  document.body.append(modal);
+  current = modal;
+  modal.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+  modal.querySelector('input, select')?.focus();
+  return modal;
+}

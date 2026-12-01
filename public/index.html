@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OBS Timeline Scheduler</title>
+  <link rel="stylesheet" href="/css/app.css" />
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+</head>
+<body>
+  <!-- ============ SETUP / SETTINGS ============ -->
+  <section id="view-setup" class="view hidden">
+    <div class="setup-card">
+      <header class="setup-head">
+        <h1 id="setup-title">Setup</h1>
+        <p id="setup-sub">Connect to OBS Studio, pick the scene to drive, and choose where your media lives.</p>
+      </header>
+
+      <form id="setup-form" autocomplete="off">
+        <fieldset>
+          <legend>OBS WebSocket</legend>
+          <div class="row">
+            <label>Server IP
+              <input name="host" type="text" placeholder="127.0.0.1" required />
+            </label>
+            <label class="narrow">Port
+              <input name="port" type="number" min="1" max="65535" placeholder="4455" required />
+            </label>
+          </div>
+          <label>Password
+            <input name="password" type="password" placeholder="Leave blank if authentication is off" />
+          </label>
+          <div class="row actions">
+            <button type="button" id="btn-test" class="btn">Test connection</button>
+            <span id="test-result" class="hint"></span>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>OBS Scene</legend>
+          <div class="row">
+            <select name="scene" id="scene-select" required>
+              <option value="">Test the connection to load scenes…</option>
+            </select>
+            <button type="button" id="btn-reload-scenes" class="btn icon" title="Reload scenes">↻</button>
+          </div>
+          <p class="hint">The sources in this scene become the layers of the timeline.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Media folders</legend>
+          <ul id="folder-list" class="folder-list"></ul>
+          <div class="row">
+            <input id="folder-input" type="text" placeholder="C:\Media\Channel  (paste a folder path)" />
+            <button type="button" id="btn-add-folder" class="btn">Add</button>
+          </div>
+          <p class="hint">Videos, images and audio inside these folders (and subfolders) appear in the Media tab.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Music captions (now / next)</legend>
+          <label class="check"><input type="checkbox" name="captionsEnabled" /> Show now / next captions on music layers</label>
+          <div id="caption-layers" class="check-list"></div>
+          <p class="hint">Each music video shows the NOW bug, then the NEXT bug, shortly after it starts and again before it ends.</p>
+          <div class="row wrap">
+            <label>Title text source <input name="captionTitleSource" type="text" placeholder="music_title" /></label>
+            <label>Artist text source <input name="captionSubtitleSource" type="text" placeholder="music_subtitle" /></label>
+            <label>Bug image source <input name="captionImageSource" type="text" placeholder="now_next" /></label>
+          </div>
+          <div class="row wrap">
+            <label>Bugs folder <input name="captionBugsFolder" type="text" placeholder="C:\bugs" /></label>
+            <label class="narrow">Now image <input name="captionNowImage" type="text" placeholder="now.png" /></label>
+            <label class="narrow">Next image <input name="captionNextImage" type="text" placeholder="next.png" /></label>
+          </div>
+          <div class="row wrap">
+            <label class="narrow">Start delay (s) <input name="captionStartDelay" type="number" min="0" step="1" /></label>
+            <label class="narrow">Before end (s) <input name="captionEndOffset" type="number" min="0" step="1" /></label>
+            <label class="narrow">Hold (s) <input name="captionHold" type="number" min="1" step="1" /></label>
+            <label class="narrow">Gap (s) <input name="captionGap" type="number" min="0" step="1" /></label>
+            <label class="narrow">Title indent (spaces) <input name="captionTitleIndent" type="number" min="0" step="1" /></label>
+          </div>
+          <label>Title cleanup (one regular expression per line, case-insensitive; matches are removed)
+            <textarea name="captionPatterns" rows="5" spellcheck="false"></textarea>
+          </label>
+          <label>Try a title <input id="caption-try" type="text" placeholder="Artist - Song (Official Music Video)" /></label>
+          <p id="caption-preview" class="hint"></p>
+          <p class="hint">Set font, size, colour and the Show / Hide Transition of these three sources in OBS. The scheduler only changes their text and the bug image.</p>
+        </fieldset>
+
+        <div class="row actions end">
+          <button type="button" id="btn-cancel-setup" class="btn ghost hidden">Cancel</button>
+          <button type="submit" id="btn-save-setup" class="btn primary">Save &amp; open timeline</button>
+        </div>
+        <p id="setup-error" class="error"></p>
+      </form>
+    </div>
+  </section>
+
+  <!-- ============ MAIN ============ -->
+  <section id="view-main" class="view hidden">
+    <div class="main-layout">
+      <div class="stage">
+        <header class="topbar">
+          <div class="status-line">
+            <span id="air-dot" class="air-dot off"></span>
+            <span id="air-text">Off Air</span>
+            <span class="sep">|</span>
+            <span id="clock-time">00:00:00</span>
+            <span class="sep">|</span>
+            <span id="clock-date">—</span>
+            <span id="obs-conn" class="conn-badge" title="OBS connection">OBS: connecting…</span>
+          </div>
+
+          <div class="tools" id="tools">
+            <button class="tool active" data-tool="select" title="Selection tool (V)">
+              <svg viewBox="0 0 24 24"><path d="M5 3l14 9-6 1.5L16.5 20l-2.3 1-3.4-6.6L6 18z"/></svg>
+            </button>
+            <button class="tool" data-tool="razor" title="Razor tool (C)">
+              <svg viewBox="0 0 24 24"><path d="M3 7l9 9-3 3-9-9zM14 2l8 8-5 5-8-8z"/></svg>
+            </button>
+            <button class="tool" data-tool="hand" title="Hand tool (H)">
+              <svg viewBox="0 0 24 24"><path d="M9 11V4a1.5 1.5 0 013 0v7m0-5a1.5 1.5 0 013 0v5m0-3a1.5 1.5 0 013 0v8a7 7 0 01-7 7h-1a7 7 0 01-6-3.4L3 13.5a1.6 1.6 0 012.8-1.6L9 15"/></svg>
+            </button>
+            <span class="tool-sep"></span>
+            <button class="tool toggle active" id="btn-snap" title="Snap (S)">
+              <svg viewBox="0 0 24 24"><path d="M6 3v8a6 6 0 0012 0V3M6 3h3m6 0h3M6 15v6m12-6v6"/></svg>
+            </button>
+            <button class="tool" id="btn-undo" title="Undo (Ctrl+Z)">
+              <svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 010 12h-3"/></svg>
+            </button>
+            <button class="tool" id="btn-redo" title="Redo (Ctrl+Y)">
+              <svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5M20 9H10a6 6 0 000 12h3"/></svg>
+            </button>
+            <span class="tool-sep"></span>
+            <button class="tool" id="btn-zoom-out" title="Zoom out (-)">−</button>
+            <button class="tool" id="btn-zoom-reset" title="Default zoom: 24 hours (0)">24h</button>
+            <button class="tool" id="btn-zoom-in" title="Zoom in (+)">+</button>
+            <button class="tool" id="btn-follow" title="Jump back to Now (N)">⌖ Now</button>
+            <span id="zoom-label" class="zoom-label"></span>
+          </div>
+
+          <div class="topbar-right">
+            <button id="btn-sync" class="btn pill" title="Sync layers with the OBS scene sources">⟳ Sync</button>
+            <button id="btn-live" class="btn pill live-btn" disabled>Go Live</button>
+            <button id="btn-settings" class="btn round" title="Settings">⚙</button>
+            <button id="btn-sidebar" class="btn round" title="Media &amp; Templates">☰</button>
+          </div>
+        </header>
+
+        <div id="template-bar" class="template-bar hidden">
+          <span class="tb-title">Template editor</span>
+          <input id="template-name" type="text" placeholder="Template name" />
+          <span class="hint">Drag media from the sidebar onto the layers. Times are offsets from the template start.</span>
+          <span id="template-error" class="error"></span>
+          <button id="btn-template-cancel" class="btn ghost">Cancel</button>
+          <button id="btn-template-save" class="btn primary">Save template</button>
+        </div>
+        <div class="timeline-wrap" id="timeline-wrap">
+          <canvas id="timeline"></canvas>
+        </div>
+        <div class="timeline-wrap hidden" id="timeline-wrap-template">
+          <canvas id="timeline-template"></canvas>
+        </div>
+      </div>
+
+      <aside id="sidebar" class="sidebar">
+        <div class="tabs">
+          <button class="tab active" data-tab="media">Media</button>
+          <button class="tab" data-tab="templates">Templates</button>
+        </div>
+        <div class="tab-body" id="tab-media">
+          <div class="sidebar-toolbar">
+            <input id="media-search" type="search" placeholder="Search media…" />
+            <button id="btn-media-refresh" class="btn icon" title="Rescan folders">↻</button>
+          </div>
+          <div id="media-list" class="card-list"></div>
+        </div>
+        <div class="tab-body hidden" id="tab-templates">
+          <div class="sidebar-toolbar">
+            <input id="template-search" type="search" placeholder="Search templates…" />
+          </div>
+          <div class="sidebar-toolbar">
+            <button id="btn-template-from-selection" class="btn small">From selection</button>
+            <button id="btn-template-new" class="btn small primary">+ Create template</button>
+          </div>
+          <div id="template-list" class="card-list"></div>
+        </div>
+        <div class="sidebar-foot">
+          <button class="btn wide" id="btn-video-instance" title="A block of videos from a folder (TV Shows, Movies…), sequential or random, with optional commercials. Click to configure, or drag onto a Media Source / VLC layer">Video Instance</button>
+          <button class="btn wide" id="btn-browser-instance" title="Click to configure, or drag onto the Browser Source layer">Browser Instance</button>
+          <button class="btn wide" id="btn-text-instance" title="Click to configure, or drag onto a Text source layer">Text Instance</button>
+          <button class="btn wide" id="btn-countdown-instance" title="Count down from a time (HH:MM:SS, MM:SS or SS) on a Text source. Click to configure, or drag onto a Text source layer">Countdown Instance</button>
+          <button class="btn wide" id="btn-show-source" title="Show any source while the pin is inside the card. Drag onto a layer, or double-click an empty spot on a layer.">Show Source</button>
+          <button class="btn wide" id="btn-mpv-instance" title="Play a URL (YouTube video / playlist, stream) or file through the mpv Media source. Click to configure, or drag onto the mpv Media layer">MPV Instance</button>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- context menu -->
+  <ul id="ctx-menu" class="ctx-menu hidden">
+    <li data-act="edit">Edit instance…</li>
+    <li data-act="split">Split at Now</li>
+    <li data-act="duplicate">Duplicate</li>
+    <li data-act="template">Save selection as template…</li>
+    <li class="sep"></li>
+    <li data-act="delete" class="danger">Delete</li>
+  </ul>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

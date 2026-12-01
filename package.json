@@ -1,0 +1,24 @@
+{
+  "name": "obs-timeline-scheduler",
+  "version": "1.0.0",
+  "description": "Browser-based 24-hour timeline playout scheduler for OBS Studio (Windows, macOS, Linux)",
+  "main": "server/index.js",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "start": "node server/index.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@ffprobe-installer/ffprobe": "^2.1.2",
+    "express": "^5.3.0",
+    "music-metadata": "^12.3.5",
+    "obs-websocket-js": "^5.0.8",
+    "ws": "^8.22.1"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

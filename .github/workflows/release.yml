@@ -1,0 +1,106 @@
+# Builds a ready-to-run zip for every platform and attaches them to a GitHub
+# Release. Each zip carries its own Node.js runtime and dependencies, so users
+# only unzip and double-click the launcher.
+#
+# Trigger: push a tag like v1.0.0 (git tag v1.0.0 && git push origin v1.0.0),
+# or run the workflow by hand from the Actions tab.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: windows-x64 }
+          - { os: macos-latest,   target: macos-arm64 }   # Apple Silicon
+          - { os: macos-15-intel, target: macos-x64 }     # Intel Macs
+          - { os: ubuntu-latest,  target: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Test
+        run: npm ci && npm test
+
+      - name: Assemble bundle
+        run: |
+          NAME="obs-timeline-scheduler-${{ matrix.target }}"
+          OUT="dist/$NAME"
+          mkdir -p "$OUT/runtime"
+          cp -R server shared public package.json package-lock.json README.md "$OUT/"
+          [ -f LICENSE ] && cp LICENSE "$OUT/" || true
+          (cd "$OUT" && npm ci --omit=dev --ignore-scripts)
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp "$(node -p process.execPath)" "$OUT/runtime/node.exe"
+            cp "Start Scheduler.bat" "$OUT/"
+          else
+            cp "$(node -p process.execPath)" "$OUT/runtime/node"
+            cp start.sh "$OUT/"
+            chmod +x "$OUT/start.sh" "$OUT/runtime/node"
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              cp "Start Scheduler.command" "$OUT/"
+              chmod +x "$OUT/Start Scheduler.command"
+            fi
+            # make sure the bundled ffprobe keeps its executable bit
+            find "$OUT/node_modules/@ffprobe-installer" -type f -name ffprobe -exec chmod +x {} \;
+          fi
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: Smoke test the bundle
+        run: |
+          cd "dist/$NAME"
+          NODE=./runtime/node; [ "$RUNNER_OS" = "Windows" ] && NODE=./runtime/node.exe
+          NO_BROWSER=1 PORT=3999 "$NODE" server/index.js > ../server.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:3999/api/config > /dev/null && { echo "server up"; exit 0; }
+            sleep 1
+          done
+          cat ../server.log; exit 1
+
+      - name: Zip
+        run: |
+          cd dist
+          rm -rf "$NAME/data"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip "$NAME.zip" "$NAME" > /dev/null
+          else
+            zip -qry "$NAME.zip" "$NAME"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: dist/${{ env.NAME }}.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
+          prerelease: ${{ github.ref_type != 'tag' }}
+          generate_release_notes: true
