@@ -67,8 +67,10 @@ jobs:
         run: |
           L="dist/$NAME/licenses"
           mkdir -p "$L"
-          curl -fsSL https://www.gnu.org/licenses/gpl-3.0.txt -o "$L/GPL-3.0.txt"
-          curl -fsSL "https://raw.githubusercontent.com/nodejs/node/$(node -v)/LICENSE" -o "$L/Node.js-LICENSE.txt"
+          cp licenses/GPL-3.0.txt "$L/GPL-3.0.txt"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 "https://raw.githubusercontent.com/nodejs/node/$(node -v)/LICENSE" -o "$L/Node.js-LICENSE.txt" \
+            || cp "$(dirname "$(node -p process.execPath)")/../LICENSE" "$L/Node.js-LICENSE.txt" \
+            || cp "$(dirname "$(node -p process.execPath)")/LICENSE" "$L/Node.js-LICENSE.txt"
           cd "dist/$NAME"
           FFPROBE="$(node -p "require('@ffprobe-installer/ffprobe').path")"
           {
