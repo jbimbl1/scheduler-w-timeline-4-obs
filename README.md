@@ -175,7 +175,8 @@ Everything is saved under `data/` next to the server (`config.json`,
   layer. The source is shown while the pin is inside the card and hidden
   otherwise; nothing else about it is changed.
 - **MPV Instance**: click or drag onto an **mpv Media** layer (the obs-mpv
-  plugin's source). Holds a URL — a YouTube video or playlist, a stream, or a
+  plugin's source. Find it at https://github.com/jbimbl1/mpv-source-obs-plugin).
+  Holds a URL — a YouTube video or playlist, a stream, or a
   file path — plus optional title/artist, quality cap, loop and shuffle.
   **Fetch info** asks yt-dlp for the title, artist and length, so the card
   gets the real duration. Titles like `Artist - Song (Official Video)` are
