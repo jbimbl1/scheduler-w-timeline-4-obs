@@ -50,12 +50,13 @@ test('random: a new line-up each time the card appears; none mode idles after th
   assert.ok(p.segments.at(-1).end <= 60 * MIN);
 });
 
-test('random after_only: the back bumper only between videos', () => {
+test('random after_only: the back bumper between videos, and as the return ident at the end', () => {
   const p = planVideo(clip({ commercials: 'after_only', bumperOut: 'C:\\TV\\Bumpers\\Out.mp4', bumperIn: 'C:\\TV\\Bumpers\\Back.mp4' }), 0, files);
   const roles = p.segments.map((s) => (s.role === 'bumper' ? s.name : s.role));
-  assert.equal(roles.at(-1), 'ad');
+  assert.equal(roles.at(-1), 'Back.mp4');
+  assert.equal(roles.at(-2), 'ad');
   assert.ok(roles.includes('Back.mp4'));
-  assert.equal(roles[roles.lastIndexOf('Back.mp4') + 1], 'program');
+  assert.equal(roles[roles.indexOf('Back.mp4') + 1], 'program');
 });
 
 test('overlay: bug + titles over the programme, ads label with countdown over commercials', () => {

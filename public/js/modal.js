@@ -533,7 +533,7 @@ export function openInstanceModal(opts) {
         return el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, label), sel);
       };
       fields.push(fileSelect('Bumper before commercials (going to break)', v.bumperOut, set('bumperOut')));
-      if (v.commercials !== 'after_only') fields.push(fileSelect('Bumper coming back from break', v.bumperIn, set('bumperIn')));
+      fields.push(fileSelect(v.commercials === 'after_only' ? 'Return ident (after the commercials)' : 'Bumper coming back from break', v.bumperIn, set('bumperIn')));
       if (v.commercials === 'both' || v.order === 'random') {
         fields.push(fieldInput({ key: 'breakLength', label: 'Length of each break (m:ss)', type: 'text', placeholder: '2:00' }, fmtShort(v.breakLength), (val) => { const ms = parseShort(val); if (Number.isFinite(ms) && ms >= 5000) { v.breakLength = ms; showPreview(); } }));
       }
@@ -544,6 +544,7 @@ export function openInstanceModal(opts) {
         : v.commercials === 'within_only' ? 'Whole videos that fit play with a break at each split (see Splits); the time left is shared by the breaks.'
         : v.commercials === 'after_only' ? 'Whole videos that fit play first; commercials fill the rest of the card.'
           : 'Breaks of the length above play inside each video; whatever time is left plays as commercials after.'));
+      fields.push(el('p', { class: 'hint wide' }, 'Only whole commercials play, so a break can end a little early or late. Bumpers always play and are not counted in the break length.'));
     }
     if (v.order === 'random' && v.commercials === 'none') fields.push(el('p', { class: 'hint wide' }, 'As many random videos as fit play back to back; the layer is empty for whatever time is left.'));
     showPreview();
