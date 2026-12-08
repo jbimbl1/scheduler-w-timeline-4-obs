@@ -16,11 +16,14 @@
 //   breakLength: ms per break when commercials = 'both' (the rest goes after)
 //   bumperOut:   video played at the start of every commercial break ("we'll be right back")
 //   bumperIn:    video played at the end of every break inside the video,
-//                right before the programme resumes ("and now back to…")
+//                right before the programme resumes ("and now back to…");
+//                with after_only it is also the return ident that ends the
+//                commercials after the video
 // }
-// Bumpers take their time out of the break they belong to. The after-video
-// commercials get bumperOut only (nothing resumes after them). A bumper that
-// does not fit in its break is left out.
+// Only whole commercials play: a break ends a little early or late, whichever
+// is closer to its length, and the next break makes up the difference.
+// Bumpers always play and are not counted in a set break length. The
+// after-video commercials of `both` get bumperOut only.
 //
 // Sequential: each occurrence of the card plays ONE video from the folder:
 //   occurrence 0 plays video #startIndex, the next occurrence (tomorrow, next
@@ -223,39 +226,85 @@ function bag(clipId, n, round) {
   return a;
 }
 
-// Fill [start, start + len) with randomly picked commercials.
-function fillAds(segments, ads, start, len, seed) {
-  let t = start;
-  const end = start + len;
-  let last = -1;
-  for (let k = 0; k < MAX_ADS_PER_GAP && end - t >= MIN_GAP_MS; k++) {
-    const rem = end - t;
-    let pool = ads.map((f, i) => i).filter((i) => ads[i].duration <= rem && (ads.length < 2 || i !== last));
-    if (!pool.length) pool = ads.map((f, i) => i).filter((i) => ads.length < 2 || i !== last);
-    const i = pool[Math.floor(seededRandom(`${seed}:${k}`) * pool.length)];
-    const f = ads[i];
-    const d = Math.min(f.duration, rem);
-    segments.push(seg(f, t, t + d, 0, 'ad'));
-    t += d; last = i;
+// Pick random whole commercials for a break whose commercials should last
+// about `target` ms, laid end to end from `start`. Commercials are never cut:
+// random ones that still fit are added until none does, then the time left is
+// either left empty (the break ends a little early) or filled by one more,
+// shortest commercial (a little late), whichever is closer to `target`. The
+// commercials never run past `limit` ms. Returns the time they take.
+function fillAds(segments, ads, start, target, limit, seed) {
+  let total = 0, last = -1, k = 0;
+  const pick = (pool) => pool[Math.floor(seededRandom(`${seed}:${k}`) * pool.length)];
+  const notLast = (pool) => (pool.length > 1 ? pool.filter((i) => i !== last) : pool);
+  const add = (i) => { const f = ads[i]; segments.push(seg(f, start + total, start + total + f.duration, 0, 'ad')); total += f.duration; last = i; k++; };
+  while (k < MAX_ADS_PER_GAP) {
+    const rem = Math.min(target, limit) - total;
+    const fits = ads.map((f, i) => i).filter((i) => ads[i].duration <= rem);
+    if (!fits.length) break;
+    add(pick(notLast(fits)));
   }
-}
-
-// A commercial break over [start, start + len): bumperOut, commercials,
-// bumperIn (when given and they fit).
-function fillBreak(segments, ads, start, len, seed, out, back) {
-  let t = start;
-  let end = start + len;
-  const outLen = out?.duration || 0, backLen = back?.duration || 0;
-  const useOut = out && outLen <= len;
-  const useBack = back && outLen * (useOut ? 1 : 0) + backLen <= len;
-  if (useOut) { segments.push(seg(out, t, t + outLen, 0, 'bumper')); t += outLen; }
-  if (useBack) end -= backLen;
-  if (end - t >= MIN_GAP_MS) fillAds(segments, ads, t, end - t, seed);
-  else end = t;
-  if (useBack) segments.push(seg(back, end, end + backLen, 0, 'bumper'));
+  const rem = target - total;
+  if (rem > 0 && k < MAX_ADS_PER_GAP) {
+    const over = notLast(ads.map((f, i) => i).filter((i) => ads[i].duration <= limit - total));
+    if (over.length) {
+      const i = over.reduce((a, b) => (ads[b].duration < ads[a].duration ? b : a));
+      if (ads[i].duration - rem < rem) add(i);
+    }
+  }
+  return total;
 }
 
 const seg = (f, start, end, seek, role, part = null) => ({ start, end, seek, role, part, path: f.path, name: f.name, type: f.type || 'video', fileDuration: f.duration });
+const len = (f) => f?.duration || 0;
+
+// Lay out a list of items from time 0:
+//   { prog: file, seek, len, part }                 a piece of a programme
+//   { brk: true, out, back, target, seed, count }   a commercial break: the out
+//       bumper, about `target` ms of commercials, the back bumper. Bumpers
+//       always play and are not counted in `target`. A break that ends early
+//       or late makes the next breaks a little longer or shorter to catch up.
+//   { brk: true, fill: true, out, back, seed }      the break that fills the
+//       rest of the card (commercials sized so it ends by the card's end).
+// No break's commercials push what follows it past the card's end.
+function layout(items, T, ads, segments, result) {
+  const fixed = (it) => (it.prog ? it.len : len(it.out) + len(it.back));
+  const after = new Array(items.length + 1).fill(0);
+  for (let i = items.length - 1; i >= 0; i--) after[i] = after[i + 1] + fixed(items[i]);
+  let t = 0, drift = 0;
+  items.forEach((it, i) => {
+    if (it.prog) {
+      if (it.len > 0) { segments.push(seg(it.prog, t, t + it.len, it.seek, 'program', it.part)); t += it.len; }
+      return;
+    }
+    const bump = len(it.out) + len(it.back);
+    let target, limit;
+    if (it.fill) {
+      if (T - t < MIN_GAP_MS) return;
+      target = limit = T - t - bump;
+    } else {
+      if (it.target + bump < MIN_GAP_MS) return;
+      limit = T - t - after[i + 1] - bump;
+      target = Math.min(it.target - drift, limit);
+    }
+    if (it.out) { segments.push(seg(it.out, t, t + len(it.out), 0, 'bumper')); t += len(it.out); }
+    const adLen = fillAds(segments, ads, t, target, limit, it.seed);
+    t += adLen;
+    if (!it.fill) drift += adLen - it.target;
+    if (it.back) { segments.push(seg(it.back, t, t + len(it.back), 0, 'bumper')); t += len(it.back); }
+    if (it.count) result.breakCount++;
+  });
+}
+
+// A programme cut into pieces at `points`, with a break item after each point.
+function programItems(items, f, playLen, points, makeBreak) {
+  let from = 0, part = 1;
+  points.forEach((p, j) => {
+    const to = Math.min(p, playLen);
+    if (to > from) { items.push({ prog: f, seek: from, len: to - from, part: part++ }); from = to; }
+    items.push(makeBreak(j));
+  });
+  if (playLen > from) items.push({ prog: f, seek: from, len: playLen - from, part: points.length ? part : null });
+}
 
 const planMemo = new WeakMap();
 
@@ -297,67 +346,49 @@ function buildPlan(clip, index, allFiles) {
 
   if (v.order === 'random') {
     const filled = fillRandom(clip, index, v, programs, pi, ads, mode, T, seed, bumperOut, bumperIn, segments, result);
-    if (filled) return finish(result);
+    if (filled) return finish(result, T);
     // not even one video fits with its commercials: play the first one cut,
     // like the sequential instance does
   }
 
+  const f = chosen[0];
+  const items = [];
   if (mode === 'none') {
-    let t = 0;
-    for (const f of chosen) {
-      const d = Math.min(f.duration, T - t);
-      if (d <= 0) break;
-      segments.push(seg(f, t, t + d, 0, 'program'));
-      t += d;
-    }
+    items.push({ prog: f, seek: 0, len: Math.min(f.duration, T), part: null });
   } else if (mode === 'after_only') {
-    let t = 0;
-    for (const f of chosen) {
-      const d = Math.min(f.duration, T - t);
-      segments.push(seg(f, t, t + d, 0, 'program'));
-      t += d;
-    }
-    if (T - t >= MIN_GAP_MS) fillBreak(segments, ads, t, T - t, `${seed}:after`, bumperOut, null);
+    items.push({ prog: f, seek: 0, len: Math.min(f.duration, T), part: null });
+    items.push({ brk: true, fill: true, out: bumperOut, back: bumperIn, seed: `${seed}:after` });
   } else {
     // within_only / both
-    const nBreaks = chosen.length * v.breaks;
-    const progTotal = chosen.reduce((s, f) => s + f.duration, 0);
-    let perBreak, after = 0, cut = 0;
-    if (progTotal >= T) {
-      // one video longer than the card: keep the breaks, cut the video's end
-      perBreak = Math.min(v.breakLength, T / 2 / Math.max(1, nBreaks));
-      cut = progTotal + perBreak * nBreaks - T;
+    const n = v.breaks;
+    const bump = len(bumperOut) + len(bumperIn);
+    let perBreak, cut = 0;
+    if (f.duration >= T) {
+      // the video is longer than the card: keep the breaks, cut the video's end
+      perBreak = Math.max(0, Math.min(v.breakLength, T / 2 / n - bump));
+      cut = f.duration + (perBreak + bump) * n - T;
     } else {
-      const left = T - progTotal;
-      if (mode === 'within_only') perBreak = left / nBreaks;
-      else { perBreak = Math.min(v.breakLength, left / nBreaks); after = left - perBreak * nBreaks; }
+      const left = T - f.duration;
+      perBreak = Math.max(0, left / n - bump);
+      if (mode === 'both') perBreak = Math.min(v.breakLength, Math.max(0, (left - len(bumperOut)) / n - bump));
     }
-    let t = 0, b = 0;
-    chosen.forEach((f, pi) => {
-      const playLen = pi === chosen.length - 1 ? Math.max(0, f.duration - cut) : f.duration;
-      // break points: the custom splits, or evenly through the part of the video that plays
-      const points = splitPoints(v, playLen);
-      let from = 0;
-      let part = 1;
-      for (const p of points) {
-        const to = Math.min(p, playLen);
-        if (to > from) { segments.push(seg(f, t, t + (to - from), from, 'program', part++)); t += to - from; from = to; }
-        const bLen = Math.min(perBreak, T - t);
-        if (bLen >= MIN_GAP_MS) { fillBreak(segments, ads, t, bLen, `${seed}:b${b}`, bumperOut, bumperIn); t += bLen; result.breakCount++; }
-        b++;
-      }
-      if (playLen > from) { segments.push(seg(f, t, t + (playLen - from), from, 'program', part)); t += playLen - from; }
-    });
-    if (after >= MIN_GAP_MS) fillBreak(segments, ads, t, Math.min(after, T - t), `${seed}:after`, bumperOut, null);
+    const playLen = Math.max(0, f.duration - cut);
+    programItems(items, f, playLen, splitPoints(v, playLen), (j) => ({ brk: true, out: bumperOut, back: bumperIn, target: perBreak, seed: `${seed}:b${j}`, count: true }));
+    if (mode === 'both') items.push({ brk: true, fill: true, out: bumperOut, back: null, seed: `${seed}:after` });
   }
-  return finish(result);
+  layout(items, T, ads, segments, result);
+  return finish(result, T);
 }
 
-function finish(result) {
+// Counts, and nothing past the card's end (a bumper that does not fit is cut).
+function finish(result, T) {
+  const segs = result.segments;
+  while (segs.length && segs.at(-1).start >= T) segs.pop();
+  if (segs.length) segs.at(-1).end = Math.min(segs.at(-1).end, T);
   result.bumperCount = 0;
   result.adCount = 0;
   result.adTime = 0;
-  for (const s of result.segments) {
+  for (const s of segs) {
     if (s.role === 'ad') { result.adCount++; result.adTime += s.end - s.start; }
     if (s.role === 'bumper') result.bumperCount++;
   }
@@ -365,12 +396,12 @@ function finish(result) {
 }
 
 // Random order: as many random videos as fit in the card, each with its
-// commercials at the set break length:
+// commercials at the set break length (bumpers come on top of it):
 //   within_only → `breaks` breaks inside every video
 //   after_only  → one break after every video
 //   both        → breaks inside every video and one after it
 // Time left over once no further video fits is shared by the breaks inside
-// the videos (within_only), or added to the last break after the videos
+// the videos (within_only), or goes to the last break after the videos
 // (after_only / both). With no commercials the layer idles after the videos.
 // The first video is the occurrence's shuffle-bag pick (never the same as the
 // previous occurrence's first); the rest come in a random order seeded per
@@ -381,7 +412,8 @@ function fillRandom(clip, index, v, programs, firstIndex, ads, mode, T, seed, bu
   const afterEach = mode === 'after_only' || mode === 'both';
   const k = within ? v.breaks : 0;
   const B = mode === 'none' ? 0 : v.breakLength;
-  const cost = (f) => f.duration + k * B + (afterEach ? B : 0);
+  const bump = mode === 'none' ? 0 : len(bumperOut) + len(bumperIn);
+  const cost = (f) => f.duration + k * (B + bump) + (afterEach ? B + bump : 0);
   const order = [firstIndex, ...shuffled(`${clip.id}:occ${index}`, programs.length, 0).filter((i) => i !== firstIndex)];
   const chosen = [];
   let used = 0;
@@ -394,25 +426,18 @@ function fillRandom(clip, index, v, programs, firstIndex, ads, mode, T, seed, bu
 
   const left = T - used;
   const perWithin = k ? B + (mode === 'within_only' ? left / (k * chosen.length) : 0) : 0;
-  let t = 0, b = 0;
+  const items = [];
+  let b = 0;
   chosen.forEach((f, ci) => {
-    const lastVideo = ci === chosen.length - 1;
-    let from = 0, part = 1;
     const points = k ? splitPoints(v, f.duration) : [];
-    for (let j = 1; j <= k; j++) {
-      const to = points[j - 1];
-      if (to > from) { segments.push(seg(f, t, t + (to - from), from, 'program', part++)); t += to - from; from = to; }
-      fillBreak(segments, ads, t, perWithin, `${seed}:b${b++}`, bumperOut, bumperIn);
-      t += perWithin; result.breakCount++;
-    }
-    if (f.duration > from) { segments.push(seg(f, t, t + (f.duration - from), from, 'program', k ? part : null)); t += f.duration - from; }
-    if (afterEach) {
-      // between videos the break ends with the "back" bumper; after the last one nothing resumes
-      const len = lastVideo ? Math.max(0, T - t) : B;
-      if (len >= MIN_GAP_MS) fillBreak(segments, ads, t, len, `${seed}:a${ci}`, bumperOut, lastVideo ? null : bumperIn);
-      t += len;
-    }
+    programItems(items, f, f.duration, points, () => ({ brk: true, out: bumperOut, back: bumperIn, target: perWithin, seed: `${seed}:b${b++}`, count: true }));
+    if (!afterEach) return;
+    // between videos the break ends with the "back" bumper; after the last one
+    // only the after_only return ident (nothing of this card resumes)
+    if (ci < chosen.length - 1) items.push({ brk: true, out: bumperOut, back: bumperIn, target: B, seed: `${seed}:a${ci}` });
+    else items.push({ brk: true, fill: true, out: bumperOut, back: mode === 'after_only' ? bumperIn : null, seed: `${seed}:a${ci}` });
   });
+  layout(items, T, ads, segments, result);
   result.programs = chosen;
   result.total = programs.length;
   return true;

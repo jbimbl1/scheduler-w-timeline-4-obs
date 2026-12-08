@@ -12,7 +12,8 @@ const programNames = (p) => [...new Set(p.segments.filter((s) => s.role === 'pro
 function checkContiguous(plan, T) {
   let t = 0;
   for (const s of plan.segments) { assert.ok(Math.abs(s.start - t) < 1, `gap at ${t}`); assert.ok(s.end > s.start); t = s.end; }
-  assert.ok(T - t < 500, `ends at ${t}, card ${T}`);
+  // whole commercials only: the card may end early by less than the shortest commercial (A3), never late
+  assert.ok(t <= T && T - t < 0.25 * MIN, `ends at ${t}, card ${T}`);
 }
 
 test('none: one video; layer idles after it when the card is longer', () => {
