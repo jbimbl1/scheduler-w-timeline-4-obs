@@ -328,7 +328,10 @@ export function openInstanceModal(opts) {
 
   function layerOf() { return layers.find((l) => l.id === c.layerId); }
   let endInput = null;
-  const setEnd = (t) => { end = Math.round(t); if (endInput) endInput.value = toLocalInput(end); };
+  let lengthInput = null;
+  // Length (h:mm:ss) is End − Start; leave it alone while it is being typed in.
+  const syncLength = () => { if (lengthInput && document.activeElement !== lengthInput) lengthInput.value = end > c.start ? fmtSeek(end - c.start) : ''; };
+  const setEnd = (t) => { end = Math.round(t); if (endInput) endInput.value = toLocalInput(end); syncLength(); };
 
   function render() {
     body.innerHTML = '';
@@ -369,9 +372,19 @@ export function openInstanceModal(opts) {
 
     // --- schedule
     const startF = fieldInput({ key: 'start', label: 'Start', type: 'datetime' }, toLocalInput(c.start), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) { const dur = end - c.start; c.start = t; end = t + dur; endF.querySelector('input').value = toLocalInput(end); } });
-    const endF = fieldInput({ key: 'end', label: 'End', type: 'datetime' }, toLocalInput(end), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) end = t; });
+    const endF = fieldInput({ key: 'end', label: 'End', type: 'datetime' }, toLocalInput(end), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) { end = t; syncLength(); } });
     endInput = endF.querySelector('input');
-    const schedFields = [startF, endF];
+    // Length moves End (Start stays put); the Video preview listens to End.
+    const lengthF = fieldInput({ key: 'length', label: 'Length (h:mm:ss)', type: 'text', placeholder: '0:30:00' }, end > c.start ? fmtSeek(end - c.start) : '', (v) => {
+      const ms = parseSeek(v);
+      if (!(ms > 0)) return;
+      end = c.start + ms;
+      endInput.value = toLocalInput(end);
+      endInput.dispatchEvent(new Event('input'));
+    });
+    lengthInput = lengthF.querySelector('input');
+    lengthInput.addEventListener('blur', syncLength);
+    const schedFields = [startF, endF, lengthF];
     const hasSeek = isTemplate || (c.kind !== 'browser' && c.kind !== 'text' && c.kind !== 'countdown' && c.kind !== 'show' && c.kind !== 'video' && c.media?.type !== 'image');
     if (hasSeek) schedFields.push(fieldInput({ key: 'seek', label: isTemplate ? 'Seek into template (h:mm:ss)' : 'Seek (h:mm:ss)', type: 'text', placeholder: '0:00:00' }, fmtSeek(c.offset), (v) => { c.offset = parseSeek(v); }));
     body.append(section('Schedule', true, ...schedFields));
@@ -411,7 +424,7 @@ export function openInstanceModal(opts) {
         if (f.key === 'from') {
           // keep the card as long as the countdown
           const ms = parseCountdown(v);
-          if (Number.isFinite(ms)) { end = c.start + ms; endF.querySelector('input').value = toLocalInput(end); }
+          if (Number.isFinite(ms)) setEnd(c.start + ms);
         }
         showPreview();
       }));
