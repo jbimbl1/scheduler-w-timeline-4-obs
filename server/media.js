@@ -141,6 +141,71 @@ export async function probeMissingDurations(files, cache, { concurrency = 3, onP
   return changed;
 }
 
+// The media list of the configured folders, with lengths read in the
+// background. `onChange` runs when there is a new list or new lengths.
+export class MediaLibrary {
+  constructor({ getFolders, durations = {}, saveDurations = () => {}, onChange = () => {}, scan = scanFolders, probe = probeMissingDurations, log = console }) {
+    this.getFolders = getFolders;
+    this.durations = durations;
+    this.saveDurations = saveDurations;
+    this.onChange = onChange;
+    this.scan = scan;
+    this.probe = probe;
+    this.log = log;
+    this.files = [];
+    this.scanned = false;  // has any scan completed? (the list may well be empty)
+    this.scanning = null;  // the latest scan while it runs
+    this.probing = null;
+    this.scanCount = 0;
+    this.shownScan = 0;    // number of the scan `files` comes from
+  }
+
+  // The current list. Scans only when no scan has completed yet; callers that
+  // arrive meanwhile wait for the same one.
+  async list() {
+    if (!this.scanned) await (this.scanning || this.rescan());
+    return this.files;
+  }
+
+  rescan() {
+    const run = this.runScan().finally(() => { if (this.scanning === run) this.scanning = null; });
+    this.scanning = run;
+    return run;
+  }
+
+  async runScan() {
+    const id = ++this.scanCount;
+    const files = await this.scan(this.getFolders());
+    if (id < this.shownScan) return this.files; // a scan started later was faster
+    this.shownScan = id;
+    this.files = files;
+    this.scanned = true;
+    const missing = applyCachedDurations(files, this.durations);
+    this.onChange();
+    this.probeMissing(missing);
+    return this.files;
+  }
+
+  // Read the unknown lengths, one run at a time. Files that turn up while a
+  // run is busy are picked up when it ends; unreadable ones are cached as
+  // null, so they are not tried again.
+  probeMissing(missing) {
+    if (!missing.length || this.probing) return;
+    this.probing = this.probe(missing, this.durations, { concurrency: 3 })
+      .then((changed) => {
+        this.probing = null;
+        // a fresh array: plans made without the lengths are remembered per list
+        this.files = [...this.files];
+        const left = applyCachedDurations(this.files, this.durations);
+        if (!changed) return;
+        this.saveDurations();
+        this.onChange();
+        this.probeMissing(left);
+      })
+      .catch((err) => { this.probing = null; this.log.warn('duration probe:', err.message); });
+  }
+}
+
 export function isInsideFolders(file, folders) {
   const resolved = path.resolve(file);
   return folders.some((f) => {

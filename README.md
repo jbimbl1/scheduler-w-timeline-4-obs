@@ -91,13 +91,24 @@ Everything is saved under `data/` next to the server (`config.json`,
 
 ## Main screen
 
-- **Top left**: On Air / Off Air indicator, 24-hour clock, full date.
-- **Go Live / Go Offline**: starts or stops the OBS stream and mirrors OBS state.
-- **⟳ Sync**: re-reads the scene's sources from OBS and rebuilds the layers
+- **Top left**: On Air / Off Air indicator ("Air status unknown" while OBS is
+  not connected), 24-hour clock, date (the full date is in the tooltip) and
+  the OBS connection.
+- **Go Live / Go Offline**: starts or stops the OBS stream and mirrors OBS
+  state. Go Offline asks first.
+- **Sync**: re-reads the scene's sources from OBS and rebuilds the layers
   in the same top-to-bottom order OBS shows. Clips stay attached to layers
-  by source name.
-- **⚙**: Settings (same form as setup).
-- **☰**: opens the sidebar with the **Media** and **Templates** tabs.
+  by source name; cards whose source is gone are removed, and a message says
+  how many.
+- **Settings** (sliders icon): same form as setup.
+- **Sidebar** (panel icon): shows or hides the sidebar with the **Media** and
+  **Templates** tabs. In a window narrower than 900 px it starts closed and
+  opens over the timeline.
+- Below these are the timeline tools and the save state. Edits are saved on
+  their own; if that fails it says **Not saved. Retry**, keeps the edits and
+  tries again, also after the connection to the server comes back.
+- A line under the top bar appears while the scheduler server or OBS cannot
+  be reached.
 
 ### Sidebar
 
@@ -160,9 +171,9 @@ Everything is saved under `data/` next to the server (`config.json`,
     **250** (title) and **155** (subtitle) by default; change the font or size
     in the modal, or clear the font to keep whatever is set in OBS.
   - On the timeline the card shows exactly what is sent to `program_title`
-    (the title template, in capitals) instead of file names: across the top
-    of each programme part, cut with "…" to fit (zoom in to read it in
-    full), and in the card's label.
+    (the title template, in capitals) instead of file names: inside each
+    programme part, cut with "…" to fit (zoom in to read it in full), and in
+    the card's label above the parts.
   - Video and commercial lengths come from the scanned media; the card is
     striped where commercials (amber) and bumpers (teal) fall, and the modal
     previews what the first occurrence will play.
@@ -282,25 +293,30 @@ timeline plays next on that layer.
 - The pin marks the present. Past clips are dimmed; the clip under the pin
   gets a white outline; a green dot in the layer header shows the layer is
   playing.
-- Each layer header has an **auto-hide switch**. On (green, the default): the
+- Each layer header has an **auto-hide switch**. On (blue, the default): the
   source is hidden in OBS whenever nothing is scheduled on that layer and
-  shown while a card is under the pin. Off (grey, struck eye): the app only
+  shown while a card is under the pin. Off (grey): the app only
   shows the source when a card plays and otherwise leaves it exactly as it
   is in OBS, so a camera, logo or looping background stays up between
   cards. The setting is saved with the schedule and survives **Sync**.
 - Default zoom shows 24 hours. `+` / `-` / `24h` buttons, `Ctrl`+wheel to
   zoom around the cursor, wheel (or drag the ruler / Hand tool) to pan,
-  `⌖ Now` to jump back.
+  **Now** to jump back.
 - Tools: **Selection** (`V`) move, trim edges, shift-click / marquee select,
   alt-click to pick one card out of a template group; **Razor** (`C`) split;
   **Hand** (`H`) pan; **Snap** (`S`).
 - **Razor split**: the left part keeps its seek, the right part seeks to the
   split point (shown with ⇥ and "seek …"), so commercials can be inserted
-  into a movie without restarting it.
+  into a movie without restarting it. Cards with nothing to seek in (image,
+  text, browser, Show Source, Video Instance) are just cut in two.
+- When the layers do not all fit, scroll them with the wheel over the layer
+  names, `Alt`+wheel, the scrollbar or `PageUp` / `PageDown`.
 - Short cards never shrink below 8 px, so a 13-second sting is still visible
-  and grabbable at the 24-hour zoom; hover a narrow card for a tooltip with
-  its name, times and length, or zoom in to see it full size.
-- Each card has an **×** badge to remove it. Double-click opens the instance
+  and grabbable at the 24-hour zoom; hover a card that does not show all of
+  its text for a tooltip with its name, times and length, or zoom in to see
+  it full size.
+- Each card has an **×** badge to remove it (on a narrow card it shows while
+  the card is hovered or selected). Double-click opens the instance
   modal. Right-click: Edit, Split at Now, Duplicate, Save selection as
   template, Delete.
 - Shortcuts: `Enter` edit, `Delete`, `Ctrl+Z` / `Ctrl+Y`, `Ctrl+D` duplicate,
@@ -373,6 +389,8 @@ public/js/sidebar.js   Media tree / Templates sidebar
 public/js/template-editor.js  Template editor page
 public/js/app.js       Wiring, clock, Go Live, shortcuts
 public/js/setup.js     Setup / Settings form
+public/js/dialog.js    Confirm dialog
+public/js/type-icons.js  Glyph per instance type (sidebar tiles, cards)
 ```
 
 `npm test` runs the unit tests (occurrences, ordering, playout diff).

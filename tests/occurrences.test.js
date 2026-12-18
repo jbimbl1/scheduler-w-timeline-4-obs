@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { occurrencesBetween, occurrenceAt, seriesEndedBefore, DAY } from '../shared/occurrences.js';
+import { occurrencesBetween, occurrenceAt, occurrenceCount, seriesEndedBefore, DAY } from '../shared/occurrences.js';
 import { folderFiles, pickForOccurrence } from '../shared/media-order.js';
 
 const at = (y, m, d, h = 0, mi = 0) => new Date(y, m - 1, d, h, mi).getTime();
@@ -67,4 +67,43 @@ test('pickForOccurrence sequences and randomizes deterministically', () => {
   const a = pickForOccurrence(files, rnd, 5, 'clip1'), b = pickForOccurrence(files, rnd, 5, 'clip1');
   assert.equal(a.path, b.path);
   assert.equal(pickForOccurrence(files, { mode: 'file', path: 'z', name: 'z' }, 3).path, 'z');
+});
+
+test('a counted series ends after its last airing, not its first', () => {
+  const start = at(2026, 11, 2, 20); // a Monday
+  const ended = (repeat, cutoff) => seriesEndedBefore({ start, duration: HOUR, repeat }, cutoff);
+  const daily = { type: 'daily', count: 30 }; // last: 1 Dec
+  assert.equal(ended(daily, at(2026, 11, 4)), false);
+  assert.equal(ended(daily, at(2026, 12, 1, 21)), false);
+  assert.equal(ended(daily, at(2026, 12, 1, 21, 1)), true);
+  const weekly = { type: 'weekly', days: [1, 3], count: 5 }; // last: Mon 16 Nov
+  assert.equal(ended(weekly, at(2026, 11, 12)), false);
+  assert.equal(ended(weekly, at(2026, 11, 16, 21)), false);
+  assert.equal(ended(weekly, at(2026, 11, 16, 21, 1)), true);
+  const monthly = { type: 'monthly', count: 3 }; // last: 2 Jan
+  assert.equal(ended(monthly, at(2027, 1, 2, 21)), false);
+  assert.equal(ended(monthly, at(2027, 1, 2, 21, 1)), true);
+  // a card that has not aired yet
+  assert.equal(ended(daily, at(2026, 10, 1)), false);
+});
+
+test('occurrenceCount counts a series with an end date', () => {
+  const count = (repeat) => occurrenceCount({ start: at(2026, 11, 2, 20), duration: HOUR, repeat });
+  assert.equal(count({ type: 'daily', until: at(2026, 11, 11, 23) }), 10);
+  assert.equal(count({ type: 'daily', until: at(2026, 11, 11, 19) }), 9);
+  assert.equal(count({ type: 'daily', until: at(2026, 11, 1) }), 0);
+  assert.equal(count({ type: 'weekly', days: [1, 3], until: at(2026, 11, 17) }), 5);
+  assert.equal(count({ type: 'weekly', until: at(2026, 12, 6) }), 5);
+  assert.equal(count({ type: 'monthly', until: at(2027, 2, 1) }), 3);
+  assert.equal(count({ type: 'daily', count: 7 }), 7);
+  assert.equal(count({ type: 'daily' }), Infinity);
+});
+
+test('occurrencesBetween from -Infinity starts at the first occurrence', () => {
+  const start = at(2026, 11, 2, 20);
+  for (const type of ['daily', 'weekly', 'monthly', 'yearly']) {
+    const occ = occurrencesBetween({ start, duration: HOUR, repeat: { type, count: 4 } }, -Infinity, Infinity);
+    assert.deepEqual(occ.map((o) => o.index), [0, 1, 2, 3], type);
+    assert.equal(occ[0].start, start);
+  }
 });

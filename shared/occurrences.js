@@ -37,7 +37,8 @@ export function isRepeating(clip) {
 }
 
 // Generator of [startMs, index] for a clip, from the first occurrence onward,
-// skipping quickly to occurrences that can still overlap `from`.
+// skipping quickly to occurrences that can still overlap `from`. A `from`
+// before the first occurrence (-Infinity included) starts at the first one.
 function* starts(clip, from) {
   const r = normalizeRepeat(clip.repeat);
   const base = clip.start;
@@ -45,9 +46,10 @@ function* starts(clip, from) {
   const limit = r.count ?? Infinity;
   const until = r.until ?? Infinity;
   const earliest = from - clip.duration;
+  const skipDays = () => (earliest <= base ? 0 : Math.max(0, dayDiff(base, earliest)));
 
   if (r.type === 'daily') {
-    let n = Math.max(0, dayDiff(base, earliest));
+    let n = skipDays();
     for (; n < limit; n++) {
       const s = addDays(base, n);
       if (s > until) return;
@@ -58,7 +60,7 @@ function* starts(clip, from) {
   if (r.type === 'weekly') {
     const days = r.days || [new Date(base).getDay()];
     // walk day by day from the base; the index counts matching weekdays
-    let d = Math.max(0, dayDiff(base, earliest));
+    let d = skipDays();
     // index of first matching day at offset d
     const weeks = Math.floor(d / 7);
     let n = weeks * days.length;
@@ -105,9 +107,11 @@ export function seriesEndedBefore(clip, cutoff) {
   if (r.type === 'none') return clip.start + clip.duration < cutoff;
   if (r.until != null) return r.until + clip.duration < cutoff;
   if (r.count != null) {
-    let last = clip.start;
-    for (const [s] of starts(clip, -Infinity)) last = s;
-    return last + clip.duration < cutoff;
+    if (clip.start + clip.duration >= cutoff) return false;
+    // ended unless some occurrence still reaches the cutoff (the walk starts
+    // near it, so a long series costs no more than a short one)
+    for (const [s] of starts(clip, cutoff)) if (s + clip.duration >= cutoff) return false;
+    return true;
   }
   return false;
 }
@@ -118,7 +122,10 @@ export function occurrenceCount(clip) {
   if (r.type === 'none') return 1;
   if (r.count != null) return r.count;
   if (r.until == null) return Infinity;
+  // the index of the last occurrence tells the count: for daily / weekly only
+  // the last days before `until` need walking (a week always holds one)
+  const from = r.type === 'daily' || r.type === 'weekly' ? r.until - 8 * DAY : -Infinity;
   let n = 0;
-  for (const _ of starts(clip, -Infinity)) n++;
+  for (const [, index] of starts(clip, from)) n = index + 1;
   return n;
 }

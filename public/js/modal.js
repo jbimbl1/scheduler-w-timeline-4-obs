@@ -1,9 +1,10 @@
 // Instance modal: everything about one instance on the timeline — schedule,
 // seek, repeat rule, playback mode, OBS source settings, audio, filters and
 // transform. Also used (in reduced form) for template instances.
-import { normalizeRepeat } from '/shared/occurrences.js';
+import { normalizeRepeat, occurrenceCount } from '/shared/occurrences.js';
 import { instanceFiles, episodeLabel as epLabel } from '/shared/media-order.js';
 import { api } from './api.js';
+import { confirmDialog } from './dialog.js';
 import { parseCountdown, formatCountdown, displayFormat } from '/shared/countdown.js';
 import { normalizeVideo, normalizeOverlay, overlayAt, planVideo, videoSources, videoFolders, episodeLabel, splitPoints } from '/shared/video-plan.js';
 import { DEFAULT_LOAD_PAD_SEC, MAX_LOAD_PAD_SEC, loadPadMs, mpvCardLength, playlistLength, expandMpvPlaylist } from '/shared/mpv-playlist.js';
@@ -20,12 +21,12 @@ export function fmtSeek(ms) {
   const s = Math.max(0, Math.round((ms || 0) / 1000));
   return `${Math.floor(s / 3600)}:${pad2(Math.floor((s % 3600) / 60))}:${pad2(s % 60)}`;
 }
+// "90" (seconds), "2:30" or "1:00:00" → ms; empty = 0. NaN for anything else
+// (a sign, an empty part, letters, more than three parts).
 export function parseSeek(str) {
-  const parts = String(str || '0').trim().split(':').map(Number);
-  if (parts.some((n) => !Number.isFinite(n))) return NaN;
-  let s = 0;
-  for (const p of parts) s = s * 60 + p;
-  return Math.max(0, Math.round(s * 1000));
+  const v = String(str ?? '').trim() || '0';
+  if (!/^\d+(\.\d+)?(:\d+(\.\d+)?){0,2}$/.test(v)) return NaN;
+  return Math.round(v.split(':').reduce((t, p) => t * 60 + Number(p), 0) * 1000);
 }
 
 // ---------- specs ----------
@@ -181,12 +182,6 @@ const COMMERCIAL_OPTIONS = [
   ['after_only', 'After only — fill the time after the video'],
   ['both', 'Both — breaks within and fill after'],
 ];
-// "2:30", "90" (seconds) or "1:00:00" → ms
-function parseShort(str) {
-  const parts = String(str || '').trim().split(':').map(Number);
-  if (!parts.length || parts.some((n) => !Number.isFinite(n) || n < 0)) return NaN;
-  return parts.reduce((t, n) => t * 60 + n, 0) * 1000;
-}
 function fmtShort(ms) {
   const s = Math.round((ms || 0) / 1000);
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
@@ -221,13 +216,22 @@ const el = (tag, attrs = {}, ...children) => {
   return n;
 };
 
+// A labelled control. `key` is how a re-render and the error messages find the
+// field again inside its section. `box` wraps the control (slider), `extra`
+// follows it (datalist).
+let fieldSeq = 0;
+function labelled({ key, label, wide, title }, input, box = input, extra = null) {
+  input.id = `mf-${++fieldSeq}`;
+  return el('div', { class: 'field' + (wide ? ' wide' : ''), 'data-key': key }, el('label', { class: 'flabel', for: input.id, title }, label), box, extra);
+}
+
 function fieldInput(spec, value, onChange) {
   let input;
   if (spec.type === 'checkbox') {
     input = el('input', { type: 'checkbox' });
     input.checked = !!value;
     input.addEventListener('change', () => onChange(input.checked));
-    return el('label', { class: 'check' }, input, ' ', spec.label);
+    return el('label', { class: 'check', 'data-key': spec.key }, input, ' ', spec.label);
   }
   if (spec.type === 'select') {
     input = el('select');
@@ -247,31 +251,52 @@ function fieldInput(spec, value, onChange) {
       cb.addEventListener('change', () => { if (cb.checked) set.add(v); else set.delete(v); onChange([...set].map(Number)); });
       wrap.append(el('label', { class: 'day' }, cb, label));
     }
-    return el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, spec.label), wrap);
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', spec.label);
+    return el('div', { class: 'field wide', 'data-key': spec.key }, el('span', { class: 'flabel' }, spec.label), wrap);
   } else {
     input = el('input', { type: spec.type === 'datetime' ? 'datetime-local' : (spec.type || 'text'), step: spec.type === 'datetime' ? '1' : spec.step, min: spec.min, max: spec.max, placeholder: spec.placeholder });
     input.value = value ?? '';
     input.addEventListener('input', () => onChange(spec.type === 'number' ? (input.value === '' ? null : Number(input.value)) : input.value));
     if (spec.type === 'number' && spec.min != null && spec.max != null && spec.step != null && (spec.max - spec.min) / spec.step <= 2000) {
-      const range = el('input', { type: 'range', min: spec.min, max: spec.max, step: spec.step });
+      const range = el('input', { type: 'range', min: spec.min, max: spec.max, step: spec.step, 'aria-label': spec.label });
       range.value = value ?? spec.def ?? 0;
       range.addEventListener('input', () => { input.value = range.value; onChange(Number(range.value)); });
       input.addEventListener('input', () => { range.value = input.value; });
-      return el('div', { class: 'field' + (spec.wide ? ' wide' : '') }, el('span', { class: 'flabel' }, spec.label), el('div', { class: 'slider' }, range, input));
+      return labelled(spec, input, el('div', { class: 'slider' }, range, input));
     }
   }
-  return el('div', { class: 'field' + (spec.wide ? ' wide' : '') }, el('span', { class: 'flabel' }, spec.label), input);
+  return labelled(spec, input);
 }
 
-function section(title, open = false, ...body) {
-  const d = el('details', { class: 'msection' }, el('summary', {}, title), el('div', { class: 'mbody' }, ...body));
-  if (open) d.open = true;
-  return d;
+// The controls of one field: its own element, or the ones inside it.
+const CONTROLS = 'input, select, textarea, button';
+const controlsOf = (f) => (!f ? [] : f.matches(CONTROLS) ? [f] : [...f.querySelectorAll(CONTROLS)]);
+
+// What is wrong with a control's value ('' = nothing). `input.check` is the
+// field's own rule; number fields also keep to their min / max. An empty
+// number falls back to its default, so that is fine.
+function problemOf(input) {
+  const own = input.check?.();
+  if (own) return own;
+  const name = input.labels?.[0]?.textContent || 'This field';
+  if (input.type === 'datetime-local') return input.value ? '' : `${name} needs a full date and time.`;
+  if (input.type !== 'number') return '';
+  if (input.validity.badInput) return `${name} must be a number.`;
+  if (input.value === '') return '';
+  const n = Number(input.value), { min, max } = input;
+  if ((min === '' || n >= Number(min)) && (max === '' || n <= Number(max))) return '';
+  return min === '' ? `${name} must be ${max} or less.` : max === '' ? `${name} must be ${min} or more.` : `${name} must be between ${min} and ${max}.`;
 }
+const isWhole = (v, min) => v !== '' && Number.isInteger(Number(v)) && Number(v) >= min;
+
+const shortDay = (t) => new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+const shortTime = (t) => { const d = new Date(t); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
 
 // ---------- the modal ----------
-let current = null;
-export function closeModal() { current?.remove(); current = null; }
+let current = null;   // closes the open modal
+// Closes it without asking; Esc, × and the backdrop ask first when there are changes.
+export function closeModal() { current?.(); }
 
 /**
  * opts: { clip, layers, files, mode: 'add'|'edit', kind: 'media'|'folder'|'browser'|'template',
@@ -303,11 +328,12 @@ export function openInstanceModal(opts) {
       if (c.video.folder && (!c.name || c.name === 'Video')) c.name = lastPart(c.video.folder);
     }
   }
+  if (!Number.isFinite(c.offset)) c.offset = 0;
   let end = c.start + c.duration;
   const isTemplate = kind === 'template';
 
   const body = el('div', { class: 'modal-body' });
-  const errorEl = el('p', { class: 'error' });
+  const errorEl = el('p', { class: 'error', id: 'modal-error', role: 'alert' });
   const kindTitle = { browser: 'browser', text: 'text', countdown: 'countdown', show: 'show/hide', mpv: 'MPV', video: 'video' }[c.kind] || 'media';
   const title = mode === 'edit' ? (isTemplate ? 'Template instance' : 'Edit instance') : (isTemplate ? 'Add template instance' : `Add ${kindTitle} instance`);
   const subtitle = isTemplate ? c.template?.name
@@ -319,28 +345,197 @@ export function openInstanceModal(opts) {
           : c.kind === 'show' ? 'Shows the source while the pin is inside the card'
             : `${c.media?.name || ''}${c.media?.mode && c.media.mode !== 'file' ? ' (folder)' : ''}`;
 
-  const modal = el('div', { class: 'modal-backdrop', onpointerdown: (e) => { if (e.target === modal) closeModal(); } },
-    el('div', { class: 'modal', role: 'dialog' },
-      el('header', { class: 'modal-head' }, el('h2', {}, title), el('span', { class: 'sub' }, subtitle), el('button', { class: 'btn round close', onclick: closeModal, title: 'Close' }, '×')),
-      body,
-      el('footer', { class: 'modal-foot' }, errorEl, el('button', { class: 'btn ghost', onclick: closeModal }, 'Cancel'), el('button', { class: 'btn primary', onclick: submit }, mode === 'edit' ? 'Apply' : 'Add instance')),
-    ));
+  const closeBtn = el('button', { class: 'btn round close', type: 'button', onclick: requestClose, title: 'Close', 'aria-label': 'Close' }, '×');
+  const submitBtn = el('button', { class: 'btn primary', type: 'button', onclick: submit, title: 'Ctrl+Enter' }, mode === 'edit' ? 'Apply' : 'Add instance');
+  const dialog = el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'modal-title', tabindex: '-1' },
+    el('header', { class: 'modal-head' }, el('h2', { id: 'modal-title' }, title), el('span', { class: 'sub' }, subtitle), closeBtn),
+    body,
+    el('footer', { class: 'modal-foot' }, errorEl, el('button', { class: 'btn ghost', type: 'button', onclick: closeModal }, 'Cancel'), submitBtn));
+  // a press that starts inside (selecting text) and ends on the backdrop does not close
+  let pressedOutside = false;
+  const modal = el('div', {
+    class: 'modal-backdrop',
+    onpointerdown: (e) => { pressedOutside = e.target === modal; },
+    onclick: (e) => { if (pressedOutside && e.target === modal) requestClose(); },
+  }, dialog);
+
+  // --- closing, with a question when something was changed
+  const opener = document.activeElement;
+  let closed = false;
+  let question = null;
+  let clean = '';   // the state after the first render, so automatic defaults are not changes
+  const stateOf = () => JSON.stringify([c, end, rawText, splitDraft]);
+  function close() {
+    if (closed) return;
+    closed = true;
+    current = null;
+    document.removeEventListener('keydown', onKey, true);
+    question?.close();
+    // only fades out from here: it no longer counts as an open modal
+    modal.className = 'modal-closing';
+    modal.inert = true;
+    setTimeout(() => modal.remove(), 120);
+    if (opener?.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
+  }
+  async function requestClose() {
+    if (closed || question) return;
+    if (stateOf() === clean) { close(); return; }
+    question = confirmDialog({ title: 'Discard changes?', body: 'Your edits to this instance will be lost.', confirm: 'Discard', cancel: 'Keep editing' });
+    const discard = await question;
+    question = null;
+    if (discard) close();
+  }
+
+  // --- keys: listened to on the document, so they work wherever the focus is
+  function onKey(e) {
+    if (document.querySelector('dialog[open]')) return;   // a question on top comes first
+    if (e.key === 'Tab') {
+      const a = document.activeElement;
+      const to = !dialog.contains(a) ? (e.shiftKey ? submitBtn : closeBtn)
+        : e.shiftKey && (a === closeBtn || a === dialog) ? submitBtn
+          : !e.shiftKey && a === submitBtn ? closeBtn : null;
+      if (to) { e.preventDefault(); to.focus(); }
+      return;
+    }
+    if (e.isComposing || (e.key !== 'Escape' && e.key !== 'Enter')) return;
+    const t = e.target;
+    const plain = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+    const oneLine = plain && t.tagName === 'INPUT' && /^(text|number|datetime-local)$/.test(t.type) && dialog.contains(t);
+    if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !oneLine) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.repeat) return;   // e.g. the Enter that opened the modal, still held down
+    if (e.key === 'Escape') requestClose();
+    else if (oneLine && c.kind === 'mpv' && t.closest('[data-key]')?.dataset.key === 'url') fetchInfo();
+    else submit();
+  }
 
   function layerOf() { return layers.find((l) => l.id === c.layerId); }
   let endInput = null;
   let lengthInput = null;
   // Length (h:mm:ss) is End − Start; leave it alone while it is being typed in.
-  const syncLength = () => { if (lengthInput && document.activeElement !== lengthInput) lengthInput.value = end > c.start ? fmtSeek(end - c.start) : ''; };
-  const setEnd = (t) => { end = Math.round(t); if (endInput) endInput.value = toLocalInput(end); syncLength(); };
+  const syncLength = () => {
+    if (!lengthInput || document.activeElement === lengthInput) return;
+    delete rawText.length;
+    lengthInput.removeAttribute('aria-invalid');
+    lengthInput.value = end > c.start ? fmtSeek(end - c.start) : '';
+  };
+  const setEnd = (t) => { end = Math.round(t); if (endInput) endInput.value = toLocalInput(end); syncLength(); refreshPreviews(); };
 
+  // The Video, Splits and On-screen graphics previews of the current render:
+  // all of them follow Start, End, Length and each other's fields.
+  let previews = [];
+  const refreshPreviews = () => previews.forEach((show) => show());
+
+  // A time typed as text. While it does not parse, the last good value stays
+  // in the card and the text is kept here: submit refuses it, a re-render
+  // shows it again.
+  const rawText = {};
+  function timeField(spec, value, parse, onTime, problem) {
+    const f = fieldInput({ type: 'text', ...spec }, rawText[spec.key] ?? value, (v) => {
+      const ms = parse(v);
+      if (Number.isFinite(ms)) { delete rawText[spec.key]; onTime(ms); } else rawText[spec.key] = v;
+    });
+    f.querySelector('input').check = () => (spec.key in rawText ? problem : '');
+    return f;
+  }
+
+  // --- sections: each says what is in it, also while closed
+  const openState = new Map();   // sections the user opened or closed; overrides the default
+  function section(id, title, open, ...content) {
+    const summary = el('summary', {}, el('span', { class: 'mtitle' }, title), el('span', { class: 'msum' }));
+    const d = el('details', { class: 'msection', 'data-sec': id }, summary, el('div', { class: 'mbody' }, ...content));
+    d.open = openState.get(id) ?? !!open;
+    summary.addEventListener('click', () => openState.set(id, !d.open));
+    return d;
+  }
+  const changedFrom = (spec, values) => (spec || []).filter((f) => values[f.key] != null && values[f.key] !== f.def).length;
+  const filtersOn = (media) => {
+    const n = FILTERS.filter((f) => f.media === media && c.settings.filters.find((x) => x.id === f.id)?.enabled).length;
+    return n ? `${n} on` : 'Off';
+  };
+  const digests = {
+    instance: () => layerOf()?.sourceName,
+    schedule: () => (end > c.start ? `${shortDay(c.start)} ${shortTime(c.start)}, ${fmtSeek(end - c.start)}` : ''),
+    repeat: () => {
+      const r = c.repeat;
+      if (r.type === 'none') return 'Does not repeat';
+      const days = (r.days || []).map(String);
+      return r.type[0].toUpperCase() + r.type.slice(1)
+        + (r.type === 'weekly' && days.length ? `, ${WEEKDAYS.filter(([v]) => days.includes(v)).map(([, d]) => d).join(' ')}` : '')
+        + (ends === 'until' ? `, until ${shortDay(r.until)}` : ends === 'count' && r.count ? `, ${r.count} time${r.count === 1 ? '' : 's'}` : '');
+    },
+    browser: () => String(c.browser.url || '').replace(/^\w+:\/\//, ''),
+    text: () => String(c.text.text || '').trim().split('\n')[0],
+    countdown: () => c.countdown.from,
+    mpv: () => c.mpv.title || c.mpv.url,
+    playlist: () => { const items = c.mpv.items || []; return `${items.length} song${items.length === 1 ? '' : 's'}, ${fmtSeek(playlistLength(items, c.mpv))}`; },
+    video: () => lastPart(c.video.folder),
+    splits: () => (c.video.commercials !== 'within_only' && c.video.commercials !== 'both' ? 'Off' : `${c.video.breaks} per video`),
+    overlay: () => (c.video.overlay?.enabled ? 'On' : 'Off'),
+    source: () => {
+      if (c.kind === 'show') return layerOf()?.sourceName;
+      const n = changedFrom(SOURCE_SETTINGS[kindOf(layerOf()?.inputKind)], c.settings.source);
+      return n ? `${n} changed` : 'Default';
+    },
+    audio: () => {
+      const a = c.settings.audio;
+      return [`${String(a.volumeDb ?? 0).replace('-', '−')} dB`, a.muted && 'muted', a.monitor && a.monitor !== 'none' && 'monitored'].filter(Boolean).join(', ');
+    },
+    vfilters: () => filtersOn('video'),
+    afilters: () => filtersOn('audio'),
+    transform: () => (c.settings.transform.enabled ? 'On' : 'Off'),
+  };
+  function refreshDigests() {
+    for (const s of body.querySelectorAll('[data-sec]')) s.querySelector('.msum').textContent = digests[s.dataset.sec]?.() || '';
+  }
+  // one listener for every field: digests follow, an error goes once its field is touched
+  const onEdit = (e) => {
+    refreshDigests();
+    const invalid = controlsOf(e.target.closest('[data-key]')).filter((i) => i.hasAttribute('aria-invalid'));
+    if (!invalid.length) return;
+    invalid.forEach((i) => { i.removeAttribute('aria-invalid'); i.removeAttribute('aria-describedby'); });
+    errorEl.textContent = '';
+  };
+  body.addEventListener('input', onEdit);
+  body.addEventListener('change', onEdit);
+
+  // Where the user is in the form, so that rebuilding it does not lose the place.
+  const findField = (sec, key) => [...body.querySelectorAll(`[data-sec="${sec}"] [data-key]`)].find((f) => f.dataset.key === key);
+  function keepPlace() {
+    const a = document.activeElement;
+    const s = body.contains(a) ? a.closest('[data-sec]') : null;
+    if (s?.open) openState.set(s.dataset.sec, true);   // do not fold up the section being used
+    const f = s && a.closest('[data-key]');
+    return { sec: s?.dataset.sec, key: f?.dataset.key, nth: controlsOf(f).indexOf(a), from: a?.selectionStart, to: a?.selectionEnd, top: body.scrollTop, pills: pillWrap?.scrollTop };
+  }
+  function restorePlace(p) {
+    body.scrollTop = p.top;
+    if (pillWrap?.isConnected && p.pills) pillWrap.scrollTop = p.pills;
+    if (!p.sec) return;
+    const target = controlsOf(findField(p.sec, p.key))[Math.max(0, p.nth)] || body.querySelector(`[data-sec="${p.sec}"] > summary`) || dialog;
+    target.focus({ preventScroll: true });
+    if (p.from != null && target.type === 'text') target.setSelectionRange(p.from, p.to);
+  }
+
+  let ends = c.repeat.until ? 'until' : c.repeat.count ? 'count' : 'never';
   function render() {
+    const place = keepPlace();
+    errorEl.textContent = '';
+    previews = [];
     body.innerHTML = '';
+    build();
+    refreshDigests();
+    restorePlace(place);
+  }
+
+  function build() {
     const layer = layerOf();
     const asp = aspects(c);
 
     // --- instance
     const instFields = [];
-    if (!isTemplate) instFields.push(fieldInput({ key: 'name', label: 'Name', type: 'text', wide: true }, c.name, (v) => { c.name = v; }));
+    if (!isTemplate) instFields.push(fieldInput({ key: 'name', label: 'Name', type: 'text' }, c.name, (v) => { c.name = v; }));
     if (!isTemplate && !lockLayer) {
       const candidates = c.kind === 'browser' ? layers.filter(isBrowserLayer) : (c.kind === 'text' || c.kind === 'countdown') ? layers.filter(isTextLayer) : c.kind === 'mpv' ? layers.filter(isMpvLayer) : c.kind === 'video' ? layers.filter(isVideoBlockLayer) : layers;
       const sel = el('select');
@@ -348,7 +543,7 @@ export function openInstanceModal(opts) {
       if (!candidates.find((l) => l.id === c.layerId)) c.layerId = candidates[0]?.id;
       sel.value = c.layerId || '';
       sel.addEventListener('change', () => { c.layerId = sel.value; render(); });
-      instFields.push(el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, 'Layer (OBS source)'), sel));
+      instFields.push(labelled({ key: 'layer', label: 'Layer (OBS source)' }, sel));
       if (!candidates.length) instFields.push(el('p', { class: 'hint bad' }, c.kind === 'browser' ? 'The scene has no Browser Source. Add one in OBS and press Sync.' : (c.kind === 'text' || c.kind === 'countdown') ? 'The scene has no Text source. Add one in OBS and press Sync.' : c.kind === 'mpv' ? 'The scene has no mpv Media source. Add one in OBS (obs-mpv plugin) and press Sync.' : c.kind === 'video' ? 'The scene has no Media Source or VLC Source. Add one in OBS and press Sync.' : 'No layers. Press Sync first.'));
     }
     if (kind === 'folder' || (c.media && c.media.mode !== 'file' && c.kind !== 'browser')) {
@@ -368,48 +563,85 @@ export function openInstanceModal(opts) {
       }
       instFields.push(el('p', { class: 'hint wide' }, `${list.length} playable file${list.length === 1 ? '' : 's'} in this folder${list.length ? ` — first: ${list[0].relative || list[0].name}` : ''}.`));
     }
-    body.append(section('Instance', true, ...instFields));
+    if (instFields.length) body.append(section('instance', 'Instance', true, ...instFields));
 
     // --- schedule
-    const startF = fieldInput({ key: 'start', label: 'Start', type: 'datetime' }, toLocalInput(c.start), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) { const dur = end - c.start; c.start = t; end = t + dur; endF.querySelector('input').value = toLocalInput(end); } });
-    const endF = fieldInput({ key: 'end', label: 'End', type: 'datetime' }, toLocalInput(end), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) { end = t; syncLength(); } });
+    const startF = fieldInput({ key: 'start', label: 'Start', type: 'datetime' }, toLocalInput(c.start), (v) => {
+      const t = fromLocalInput(v);
+      if (!Number.isFinite(t)) return;
+      end = t + (end - c.start);
+      c.start = t;
+      endInput.value = toLocalInput(end);
+      refreshPreviews();
+    });
+    const endF = fieldInput({ key: 'end', label: 'End', type: 'datetime' }, toLocalInput(end), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) { end = t; syncLength(); refreshPreviews(); } });
     endInput = endF.querySelector('input');
-    // Length moves End (Start stays put); the Video preview listens to End.
-    const lengthF = fieldInput({ key: 'length', label: 'Length (h:mm:ss)', type: 'text', placeholder: '0:30:00' }, end > c.start ? fmtSeek(end - c.start) : '', (v) => {
-      const ms = parseSeek(v);
-      if (!(ms > 0)) return;
+    endInput.check = () => (endInput.value && end <= c.start ? 'End must be after start.' : '');
+    // Length moves End (Start stays put)
+    const lengthF = timeField({ key: 'length', label: 'Length', placeholder: 'h:mm:ss' }, end > c.start ? fmtSeek(end - c.start) : '', (v) => parseSeek(v) || NaN, (ms) => {
       end = c.start + ms;
       endInput.value = toLocalInput(end);
-      endInput.dispatchEvent(new Event('input'));
-    });
+      refreshPreviews();
+    }, 'Length must look like h:mm:ss and be longer than 0.');
     lengthInput = lengthF.querySelector('input');
-    lengthInput.addEventListener('blur', syncLength);
+    lengthInput.addEventListener('blur', () => { if (!('length' in rawText)) syncLength(); });
     const schedFields = [startF, endF, lengthF];
     const hasSeek = isTemplate || (c.kind !== 'browser' && c.kind !== 'text' && c.kind !== 'countdown' && c.kind !== 'show' && c.kind !== 'video' && c.media?.type !== 'image');
-    if (hasSeek) schedFields.push(fieldInput({ key: 'seek', label: isTemplate ? 'Seek into template (h:mm:ss)' : 'Seek (h:mm:ss)', type: 'text', placeholder: '0:00:00' }, fmtSeek(c.offset), (v) => { c.offset = parseSeek(v); }));
-    body.append(section('Schedule', true, ...schedFields));
+    if (hasSeek) schedFields.push(timeField({ key: 'seek', label: 'Seek', placeholder: 'h:mm:ss', title: isTemplate ? 'Where in the template to start' : 'Where in the media to start' }, fmtSeek(c.offset), parseSeek, (ms) => { c.offset = ms; }, 'Seek must look like h:mm:ss.'));
+    const schedule = section('schedule', 'Schedule', true, ...schedFields);
+    schedule.querySelector('.mbody').classList.add('sched', hasSeek ? 'sched-4' : 'sched-3');
+    body.append(schedule);
 
     // --- repeat
     const r = c.repeat;
-    const ends = r.until ? 'until' : r.count ? 'count' : 'never';
-    const repFields = [fieldInput({ key: 'rtype', label: 'Repeat', type: 'select', options: [['none', 'Does not repeat'], ['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['yearly', 'Yearly']] }, r.type, (v) => { c.repeat = normalizeRepeat({ ...r, type: v, days: r.days || [new Date(c.start).getDay()] }); render(); })];
-    if (r.type === 'weekly') repFields.push(fieldInput({ key: 'days', label: 'On days', type: 'weekdays' }, r.days || [new Date(c.start).getDay()], (v) => { c.repeat.days = v; }));
-    if (r.type !== 'none') {
-      repFields.push(fieldInput({ key: 'ends', label: 'Ends', type: 'select', options: [['never', 'Never'], ['until', 'On date'], ['count', 'After N occurrences']] }, ends, (v) => { c.repeat.until = v === 'until' ? (r.until || c.start + 7 * 86400000) : null; c.repeat.count = v === 'count' ? (r.count || 2) : null; render(); }));
-      if (ends === 'until') repFields.push(fieldInput({ key: 'until', label: 'Until', type: 'datetime' }, toLocalInput(r.until), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) c.repeat.until = t; }));
-      if (ends === 'count') repFields.push(fieldInput({ key: 'count', label: 'Occurrences', type: 'number', min: 1, max: 100000 }, r.count, (v) => { c.repeat.count = v; }));
+    const repFields = [fieldInput({ key: 'rtype', label: 'Repeat', type: 'select', options: [['none', 'Does not repeat'], ['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['yearly', 'Yearly']] }, r.type, (v) => {
+      c.repeat = normalizeRepeat({ ...r, type: v, days: r.days || [new Date(c.start).getDay()] });
+      if (v === 'none') ends = 'never';
+      render();
+    })];
+    if (r.type === 'weekly') {
+      const daysF = fieldInput({ key: 'days', label: 'On days', type: 'weekdays' }, r.days || [new Date(c.start).getDay()], (v) => { c.repeat.days = v; });
+      daysF.querySelector('input').check = () => (daysF.querySelector('input:checked') ? '' : 'Pick at least one weekday.');
+      repFields.push(daysF);
     }
-    body.append(section('Repeat', r.type !== 'none', ...repFields));
+    if (r.type !== 'none') {
+      repFields.push(fieldInput({ key: 'ends', label: 'Ends', type: 'select', options: [['never', 'Never'], ['until', 'On date'], ['count', 'After N occurrences']] }, ends, (v) => {
+        ends = v;
+        c.repeat.until = v === 'until' ? (r.until || c.start + 7 * 86400000) : null;
+        c.repeat.count = v === 'count' ? (r.count || 2) : null;
+        render();
+      }));
+      if (ends === 'until') {
+        const untilF = fieldInput({ key: 'until', label: 'Until', type: 'datetime' }, toLocalInput(r.until), (v) => { const t = fromLocalInput(v); if (Number.isFinite(t)) c.repeat.until = t; });
+        const input = untilF.querySelector('input');
+        // an end date that leaves no occurrence would make the card vanish
+        input.check = () => {
+          if (!input.value || occurrenceCount({ start: c.start, duration: end - c.start, repeat: c.repeat }) > 0) return '';
+          return c.repeat.until < c.start ? 'The repeat ends before it starts. Set Until to the Start or later.' : 'None of the chosen weekdays falls between Start and Until.';
+        };
+        repFields.push(untilF);
+      }
+      if (ends === 'count') {
+        const countF = fieldInput({ key: 'count', label: 'Occurrences', type: 'number', min: 1, max: 100000 }, r.count, (v) => { c.repeat.count = v; });
+        const input = countF.querySelector('input');
+        input.check = () => (isWhole(input.value, 1) ? '' : 'Occurrences must be a whole number, 1 or more.');
+        repFields.push(countF);
+      }
+    }
+    body.append(section('repeat', 'Repeat', r.type !== 'none', ...repFields));
 
     if (isTemplate) return;
 
     if (c.kind === 'video') body.append(videoSection(), splitsSection(), overlaySection());
 
+    // the sections most cards leave alone, kept together at the end
+    const optional = [];
+
     // --- OBS source settings
     if (c.kind === 'browser') {
-      body.append(section('Browser source', true, ...BROWSER_FIELDS.map((f) => fieldInput(f, c.browser[f.key], (v) => { c.browser[f.key] = v; }))));
+      body.append(section('browser', 'Browser source', true, ...BROWSER_FIELDS.map((f) => fieldInput(f, c.browser[f.key], (v) => { c.browser[f.key] = v; }))));
     } else if (c.kind === 'text') {
-      body.append(section('Text source', true, ...TEXT_FIELDS.map((f) => fieldInput(f, c.text[f.key], (v) => { c.text[f.key] = v; }))));
+      body.append(section('text', 'Text source', true, ...TEXT_FIELDS.map((f) => fieldInput(f, c.text[f.key], (v) => { c.text[f.key] = v; }))));
     } else if (c.kind === 'countdown') {
       const preview = el('p', { class: 'hint wide' });
       const showPreview = () => {
@@ -429,25 +661,25 @@ export function openInstanceModal(opts) {
         showPreview();
       }));
       showPreview();
-      body.append(section('Countdown', true, ...fields, preview));
+      body.append(section('countdown', 'Countdown', true, ...fields, preview));
     } else if (c.kind === 'mpv') {
       body.append(...mpvSections());
     } else if (c.kind === 'show') {
-      body.append(section('Source', false, el('p', { class: 'hint' }, `${layer?.sourceName || 'The source'} is shown while the pin is inside this card and hidden otherwise. Nothing else is changed.`)));
+      optional.push(section('source', 'Source', false, el('p', { class: 'hint' }, `${layer?.sourceName || 'The source'} is shown while the pin is inside this card and hidden otherwise. Nothing else is changed.`)));
     } else {
       const k = kindOf(layer?.inputKind);
       const spec = SOURCE_SETTINGS[k];
       if (spec) {
-        body.append(section(`${layer.sourceName} settings (${k.replace(/_source/, '').replace('ffmpeg', 'Media Source')})`, false,
+        optional.push(section('source', `${layer.sourceName} settings (${k.replace(/_source/, '').replace('ffmpeg', 'Media Source')})`, false,
           ...spec.map((f) => fieldInput(f, c.settings.source[f.key] ?? f.def, (v) => { c.settings.source[f.key] = v; }))));
       } else if (layer) {
-        body.append(section('Source settings', false, el('p', { class: 'hint' }, `No extra settings for ${layer.inputKind || 'this source type'}; the file will be assigned and the source enabled.`)));
+        optional.push(section('source', 'Source settings', false, el('p', { class: 'hint' }, `No extra settings for ${layer.inputKind || 'this source type'}; the file will be assigned and the source enabled.`)));
       }
     }
 
     // --- audio
     if (asp.audio) {
-      body.append(section('Audio', false, ...AUDIO_FIELDS.map((f) => fieldInput(f, c.settings.audio[f.key] ?? f.def, (v) => { c.settings.audio[f.key] = v; }))));
+      optional.push(section('audio', 'Audio', false, ...AUDIO_FIELDS.map((f) => fieldInput(f, c.settings.audio[f.key] ?? f.def, (v) => { c.settings.audio[f.key] = v; }))));
     }
 
     // --- filters
@@ -457,33 +689,34 @@ export function openInstanceModal(opts) {
       const state = existing || { id: spec.id, kind: spec.kind, enabled: false, settings: Object.fromEntries(spec.params.map((p) => [p.key, p.def])) };
       if (!existing) { c.settings.filters.push(state); byId.set(spec.id, state); }
       const paramsWrap = el('div', { class: 'fparams' + (state.enabled ? '' : ' hidden') });
-      for (const p of spec.params) paramsWrap.append(fieldInput({ ...p, type: p.type || 'number' }, state.settings[p.key] ?? p.def, (v) => { state.settings[p.key] = v; }));
-      const toggle = fieldInput({ label: spec.label, type: 'checkbox' }, state.enabled, (v) => { state.enabled = v; paramsWrap.classList.toggle('hidden', !v); });
+      for (const p of spec.params) paramsWrap.append(fieldInput({ ...p, key: `${spec.id}-${p.key}`, type: p.type || 'number' }, state.settings[p.key] ?? p.def, (v) => { state.settings[p.key] = v; }));
+      const toggle = fieldInput({ key: spec.id, label: spec.label, type: 'checkbox' }, state.enabled, (v) => { state.enabled = v; paramsWrap.classList.toggle('hidden', !v); });
       return el('div', { class: 'filter' }, toggle, paramsWrap);
     };
     const videoFilters = FILTERS.filter((f) => f.media === 'video');
     const audioFilters = FILTERS.filter((f) => f.media === 'audio');
     const anyOn = (list) => list.some((f) => byId.get(f.id)?.enabled);
-    if (asp.video) body.append(section('Video filters', anyOn(videoFilters), ...videoFilters.map(renderFilter)));
-    if (asp.audio) body.append(section('Audio filters', anyOn(audioFilters), ...audioFilters.map(renderFilter)));
+    if (asp.video) optional.push(section('vfilters', 'Video filters', anyOn(videoFilters), ...videoFilters.map(renderFilter)));
+    if (asp.audio) optional.push(section('afilters', 'Audio filters', anyOn(audioFilters), ...audioFilters.map(renderFilter)));
 
     // --- transform
     const t = c.settings.transform;
     const tFields = el('div', { class: 'grid' + (t.enabled ? '' : ' hidden') }, ...TRANSFORM_FIELDS.map((f) => fieldInput(f, t[f.key] ?? f.def, (v) => { t[f.key] = v; })));
-    body.append(section('Transform', !!t.enabled, fieldInput({ label: 'Override position / scale / crop for this instance', type: 'checkbox' }, t.enabled, (v) => { t.enabled = v; tFields.classList.toggle('hidden', !v); }), tFields));
+    optional.push(section('transform', 'Transform', !!t.enabled, fieldInput({ key: 'enabled', label: 'Override position / scale / crop for this instance', type: 'checkbox' }, t.enabled, (v) => { t.enabled = v; tFields.classList.toggle('hidden', !v); }), tFields));
+    body.append(el('div', { class: 'mgroup', role: 'group', 'aria-labelledby': 'modal-optional' }, el('p', { class: 'mgroup-cap', id: 'modal-optional' }, 'Optional'), ...optional));
   }
 
   // --- video block: folder, order, commercials, breaks + a live preview of the plan
   function videoSection() {
     const v = c.video;
     const roots = [...new Set(files.map((f) => f.root).filter(Boolean))];
-    const folderSelect = (label, value, onChange) => {
+    const folderSelect = (key, label, value, onChange) => {
       const sel = el('select');
       sel.append(el('option', { value: '' }, '— choose a folder —'));
       for (const p of allFolders) sel.append(el('option', { value: p }, folderLabel(p, roots)));
       sel.value = value || '';
       sel.addEventListener('change', () => onChange(sel.value));
-      return el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, label), sel);
+      return labelled({ key, label, wide: true }, sel);
     };
     const preview = el('p', { class: 'hint wide' });
     const showPreview = () => {
@@ -508,10 +741,10 @@ export function openInstanceModal(opts) {
       preview.className = 'hint wide' + (plan.warnings.length ? ' bad' : '');
       preview.textContent = lines.join(' ');
     };
-    const set = (k, rerender = false) => (val) => { v[k] = val; if (rerender) render(); else showPreview(); };
+    const set = (k, rerender = false) => (val) => { v[k] = val; if (rerender) render(); else refreshPreviews(); };
     const { programs } = videoSources(v, files);
     const fields = [
-      folderSelect('Video folder (e.g. TV Shows, Movies)', v.folder, (p) => {
+      folderSelect('folder', 'Video folder (e.g. TV Shows, Movies)', v.folder, (p) => {
         const auto = !c.name || c.name === 'Video' || c.name === lastPart(v.folder);
         v.folder = p;
         if (auto) c.name = p ? lastPart(p) : 'Video';
@@ -529,26 +762,26 @@ export function openInstanceModal(opts) {
       });
       if (!opts.length) opts.push(['0', '1. (no videos found yet)']);
       const startVal = String(Math.min(v.startIndex, Math.max(0, programs.length - 1)));
-      fields.push(fieldInput({ key: 'startIndex', label: 'Start at episode', type: 'select', options: opts, wide: true }, startVal, (val) => { v.startIndex = Math.max(0, +val || 0); showPreview(); }));
+      fields.push(fieldInput({ key: 'startIndex', label: 'Start at episode', type: 'select', options: opts, wide: true }, startVal, (val) => { v.startIndex = Math.max(0, +val || 0); refreshPreviews(); }));
     }
     fields.push(fieldInput({ key: 'commercials', label: 'Commercials', type: 'select', options: COMMERCIAL_OPTIONS, wide: true }, v.commercials, set('commercials', true)));
     if (v.commercials !== 'none') {
-      fields.push(folderSelect('Commercials folder (picked at random)', v.adsFolder, set('adsFolder')));
+      fields.push(folderSelect('adsFolder', 'Commercials folder (picked at random)', v.adsFolder, set('adsFolder')));
       // bumpers: any video file in the media folders
       const videoFiles = files.filter((f) => f.type === 'video').sort((a, b) => String(a.relative || a.name).localeCompare(String(b.relative || b.name), undefined, { numeric: true }));
-      const fileSelect = (label, value, onChange) => {
+      const fileSelect = (key, label, value, onChange) => {
         const sel = el('select');
         sel.append(el('option', { value: '' }, '— none —'));
         for (const f of videoFiles) sel.append(el('option', { value: f.path }, `${f.relative || f.name}${f.duration ? ` (${fmtShort(f.duration)})` : ''}`));
         if (value && !videoFiles.some((f) => f.path === value)) sel.append(el('option', { value }, `${lastPart(value)} (missing)`));
         sel.value = value || '';
         sel.addEventListener('change', () => onChange(sel.value));
-        return el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, label), sel);
+        return labelled({ key, label, wide: true }, sel);
       };
-      fields.push(fileSelect('Bumper before commercials (going to break)', v.bumperOut, set('bumperOut')));
-      fields.push(fileSelect(v.commercials === 'after_only' ? 'Return ident (after the commercials)' : 'Bumper coming back from break', v.bumperIn, set('bumperIn')));
+      fields.push(fileSelect('bumperOut', 'Bumper before commercials (going to break)', v.bumperOut, set('bumperOut')));
+      fields.push(fileSelect('bumperIn', v.commercials === 'after_only' ? 'Return ident (after the commercials)' : 'Bumper coming back from break', v.bumperIn, set('bumperIn')));
       if (v.commercials === 'both' || v.order === 'random') {
-        fields.push(fieldInput({ key: 'breakLength', label: 'Length of each break (m:ss)', type: 'text', placeholder: '2:00' }, fmtShort(v.breakLength), (val) => { const ms = parseShort(val); if (Number.isFinite(ms) && ms >= 5000) { v.breakLength = ms; showPreview(); } }));
+        fields.push(timeField({ key: 'breakLength', label: 'Length of each break (m:ss)', placeholder: '2:00' }, fmtShort(v.breakLength), (val) => { const ms = parseSeek(val); return ms >= 5000 ? ms : NaN; }, (ms) => { v.breakLength = ms; refreshPreviews(); }, 'Length of each break must look like m:ss and be 0:05 or longer.'));
       }
       fields.push(el('p', { class: 'hint wide' }, v.order === 'random' ? (
         v.commercials === 'within_only' ? 'As many random videos as fit play, each with the breaks above inside it; time left over makes the breaks a little longer.'
@@ -561,20 +794,20 @@ export function openInstanceModal(opts) {
     }
     if (v.order === 'random' && v.commercials === 'none') fields.push(el('p', { class: 'hint wide' }, 'As many random videos as fit play back to back; the layer is empty for whatever time is left.'));
     showPreview();
-    // keep the preview in step with the Start / End fields
-    for (const inp of body.querySelectorAll('input[type="datetime-local"]')) inp.addEventListener('input', showPreview);
-    return section('Video', true, ...fields, preview);
+    previews.push(showPreview);
+    return section('video', 'Video', true, ...fields, preview);
   }
 
   // --- splits: how many breaks go inside each video and where (seek into the
   // video). Each part resumes where the one before it was split; the list
   // below works out when every part goes on air.
   let splitDraft = null;   // the split inputs as typed (ms or NaN) once edited
-  let splitError = '';
+  let splitText = {};      // index → text of a split that does not parse, for a re-render
+  let splitError = '', splitBad = -1;
   function splitsSection() {
     const v = c.video;
     if (v.commercials !== 'within_only' && v.commercials !== 'both') {
-      return section('Splits', false, el('p', { class: 'hint wide' }, 'Splitting a video puts a commercial break between its parts. Set Commercials (above) to “Within only” or “Both” to choose the splits.'));
+      return section('splits', 'Splits', false, el('p', { class: 'hint wide' }, 'Splitting a video puts a commercial break between its parts. Set Commercials (above) to “Within only” or “Both” to choose the splits.'));
     }
     const rows = el('div', { class: 'split-rows wide' });
     const parts = el('div', { class: 'split-parts wide' });
@@ -596,9 +829,10 @@ export function openInstanceModal(opts) {
     const currentPoints = (playLen) => splitDraft || splitPoints(normalizeVideo(v), playLen || 0);
     const commit = () => {
       splitError = '';
+      splitBad = -1;
       if (!splitDraft) return;
-      if (splitDraft.some((p) => !Number.isFinite(p) || p <= 0)) splitError = 'Every split must be a time after 0:00:00, like 0:12:30.';
-      else if (splitDraft.some((p, i) => i && p <= splitDraft[i - 1])) splitError = 'Each split must come after the one before it.';
+      if ((splitBad = splitDraft.findIndex((p) => !(p > 0))) >= 0) splitError = 'Every split must be a time after 0:00:00, like 0:12:30.';
+      else if ((splitBad = splitDraft.findIndex((p, i) => i && p <= splitDraft[i - 1])) >= 0) splitError = 'Each split must come after the one before it.';
       if (!splitError) v.splitAt = splitDraft.slice();
     };
     const modeLabel = el('span', { class: 'flabel' });
@@ -636,14 +870,16 @@ export function openInstanceModal(opts) {
       const pts = currentPoints(firstVideo().playLen);
       pts.forEach((p, i) => {
         const inp = el('input', { type: 'text', placeholder: '0:00:00' });
-        inp.value = Number.isFinite(p) ? fmtSeek(p) : '';
+        inp.value = Number.isFinite(p) ? fmtSeek(p) : splitText[i] ?? '';
+        inp.check = () => (splitError && splitBad === i ? `Splits: ${splitError}` : '');
         inp.addEventListener('input', () => {
           // first edit: freeze the shown times as custom splits
           if (!splitDraft) splitDraft = currentPoints(firstVideo().playLen).slice();
           splitDraft[i] = inp.value.trim() ? parseSeek(inp.value) : NaN;
-          commit(); showParts();
+          splitText[i] = inp.value;
+          commit(); refreshPreviews();
         });
-        rows.append(el('div', { class: 'field' }, el('span', { class: 'flabel' }, `Split ${i + 1} at (h:mm:ss into the video)`), inp));
+        rows.append(labelled({ key: `split-${i}`, label: `Split ${i + 1} at (h:mm:ss into the video)` }, inp));
       });
     };
     const count = fieldInput({ key: 'breaks', label: 'Number of splits (breaks within each video)', type: 'number', min: 0, max: 20 }, v.breaks, (val) => {
@@ -652,6 +888,7 @@ export function openInstanceModal(opts) {
       const { playLen } = firstVideo();
       const custom = splitDraft || (v.splitAt?.length === v.breaks ? v.splitAt.slice() : null);
       v.breaks = n;
+      splitText = {};
       if (custom) {
         // keep the splits already chosen; new ones share the rest of the video
         const kept = custom.slice(0, n);
@@ -662,13 +899,15 @@ export function openInstanceModal(opts) {
         commit();
         if (splitError) { splitDraft = null; splitError = ''; v.splitAt = []; }   // no room left: back to even
       } else { splitDraft = null; v.splitAt = []; }
-      buildRows(); showParts();
+      buildRows(); refreshPreviews();
     });
-    const evenBtn = el('button', { class: 'btn small', type: 'button', title: 'Put the splits evenly through each video' }, 'Space evenly');
-    evenBtn.onclick = () => { splitDraft = null; splitError = ''; v.splitAt = []; buildRows(); showParts(); };
+    const countInput = count.querySelector('input');
+    countInput.check = () => (countInput.value === '' || isWhole(countInput.value, 0) ? '' : 'Number of splits must be a whole number, 0 to 20.');
+    const evenBtn = el('button', { class: 'btn small', type: 'button', 'data-key': 'even', title: 'Put the splits evenly through each video' }, 'Space evenly');
+    evenBtn.onclick = () => { splitDraft = null; splitText = {}; splitError = ''; v.splitAt = []; errorEl.textContent = ''; buildRows(); refreshPreviews(); };
     buildRows(); showParts();
-    for (const inp of body.querySelectorAll('input[type="datetime-local"]')) inp.addEventListener('input', () => { if (!splitDraft && !v.splitAt?.length) buildRows(); showParts(); });
-    return section('Splits', true, count, el('div', { class: 'field' }, modeLabel, evenBtn), rows, msg, parts);
+    previews.push(() => { if (!splitDraft && !v.splitAt?.length) buildRows(); showParts(); });
+    return section('splits', 'Splits', true, count, el('div', { class: 'field' }, modeLabel, evenBtn), rows, msg, parts);
   }
 
   // --- MPV: URL, Fetch info, and playlist mode (one card per song)
@@ -685,80 +924,105 @@ export function openInstanceModal(opts) {
     if (filling) return;
     filling = true;
     try {
-      for (const it of [...(c.mpv.items || [])]) {
-        if (it.duration || it.lookedUp || !(c.mpv.items || []).includes(it)) continue;
+      // looked up again each time: the list may be reordered, trimmed or fetched anew meanwhile
+      let it;
+      while ((it = (c.mpv.items || []).find((x) => !x.duration && !x.lookedUp))) {
         it.lookedUp = true;
-        try {
-          const r = await api.mpvProbe(it.url);
-          if (r.duration) it.duration = r.duration;
-          if (!it.title && r.title) it.title = r.title;
-          if (!it.artist && r.artist) it.artist = r.artist;
-        } catch (err) { it.error = err.message || 'yt-dlp could not read it'; }   // e.g. an offline live stream
-        if (!modal.isConnected) return;   // modal closed meanwhile
+        let r = null, failed = null;
+        try { r = await api.mpvProbe(it.url); } catch (err) { failed = err.message || 'yt-dlp could not read it'; }   // e.g. an offline live stream
+        if (closed) return;
+        if (!(c.mpv.items || []).includes(it)) continue;
+        if (failed) it.error = failed;
+        if (r?.duration) it.duration = r.duration;
+        if (!it.title && r?.title) it.title = r.title;
+        if (!it.artist && r?.artist) it.artist = r.artist;
         onUpdate();
       }
     } finally { filling = false; }
   }
 
+  // "Fetch info": an answer only counts while the modal is open and the URL is
+  // still the one that was asked about.
+  let fetching = null;   // the lookup in progress
+  let fetchBtn = null, fetchInfoEl = null;
+  function showFetch(text = '', bad = false) {
+    if (!fetchBtn) return;
+    fetchInfoEl.textContent = text;
+    fetchInfoEl.className = 'hint wide' + (bad ? ' bad' : '');
+    // not `disabled`: that would drop the keyboard focus
+    fetchBtn.setAttribute('aria-disabled', String(!!fetching));
+  }
+  async function fetchInfo() {
+    if (fetching) return;
+    const m = c.mpv;
+    const job = fetching = {};
+    showFetch('Asking yt-dlp…');
+    let r;
+    try { r = await api.mpvProbe(m.url); } catch (err) {
+      if (closed || fetching !== job) return;
+      fetching = null;
+      showFetch(err.message, true);
+      return;
+    }
+    if (closed || fetching !== job) return;
+    fetching = null;
+    m.kind = r.kind;
+    m.entries = r.entries;
+    m.duration = r.duration;
+    if (r.kind === 'playlist') {
+      // playlist mode: every song becomes its own card
+      m.playlistTitle = r.title;
+      m.items = (r.items || []).map((it) => ({ url: it.url, title: it.title || '', artist: it.artist || '', duration: it.duration || null }));
+      m.split = true;
+      if (!c.name || c.name === 'MPV') c.name = r.title || c.name;
+    } else {
+      delete m.items;
+      m.title = r.title || m.title;
+      m.artist = r.artist || m.artist;
+      if (!c.name || c.name === 'MPV') c.name = r.artist && r.title ? `${r.artist} - ${r.title}` : (r.title || c.name);
+    }
+    mpvEnd();
+    render();
+  }
+
   function mpvSections() {
     const m = c.mpv;
-    const info = el('p', { class: 'hint wide' });
-    const fetchBtn = el('button', { class: 'btn small', type: 'button' }, 'Fetch info');
-    fetchBtn.onclick = async () => {
-      fetchBtn.disabled = true; info.textContent = 'Asking yt-dlp…'; info.className = 'hint wide';
-      try {
-        const r = await api.mpvProbe(m.url);
-        m.kind = r.kind;
-        m.entries = r.entries;
-        m.duration = r.duration;
-        if (r.kind === 'playlist') {
-          // playlist mode: every song becomes its own card
-          m.playlistTitle = r.title;
-          m.items = (r.items || []).map((it) => ({ url: it.url, title: it.title || '', artist: it.artist || '', duration: it.duration || null }));
-          m.split = true;
-          if (!c.name || c.name === 'MPV') c.name = r.title || c.name;
-        } else {
-          delete m.items;
-          m.title = r.title || m.title;
-          m.artist = r.artist || m.artist;
-          if (!c.name || c.name === 'MPV') c.name = r.artist && r.title ? `${r.artist} - ${r.title}` : (r.title || c.name);
-        }
-        mpvEnd();
-        render();
-      } catch (err) {
-        info.textContent = err.message; info.className = 'hint wide bad'; fetchBtn.disabled = false;
-      }
-    };
+    fetchInfoEl = el('p', { class: 'hint wide', role: 'status' });
+    fetchBtn = el('button', { class: 'btn small', type: 'button', onclick: fetchInfo, 'data-key': 'fetch' }, 'Fetch info');
+    showFetch(fetching ? 'Asking yt-dlp…' : '');
     const playlist = isPlaylistMode();
     const fields = MPV_FIELDS.filter((f) => !(playlist && MPV_SINGLE_ONLY.has(f.key))).map((f) => fieldInput(f, m[f.key], (v) => {
       m[f.key] = v;
+      if (f.key === 'url') { fetching = null; showFetch(); }   // a lookup of the old URL no longer counts
       if (f.key === 'url' && m.items) {
         // a new URL: the fetched playlist no longer applies, fetch again
         delete m.items; m.kind = 'video'; m.duration = null;
         render();
-        const box = [...body.querySelectorAll('input')].find((i) => i.value === v);
-        if (box) { box.focus(); box.setSelectionRange(v.length, v.length); }
       }
       if (f.key === 'loadPadSec') { mpvEnd(); if (playlist) renderPills(); }
     }));
     const tail = [];
     if (m.kind === 'playlist' && Array.isArray(m.items)) {
-      tail.push(fieldInput({ label: 'Playlist mode: one card per song (reorder or remove them here or on the timeline)', type: 'checkbox' }, m.split !== false, (v) => { m.split = v; mpvEnd(); render(); }));
+      tail.push(fieldInput({ key: 'split', label: 'Playlist mode: one card per song (reorder or remove them here or on the timeline)', type: 'checkbox' }, m.split !== false, (v) => { m.split = v; mpvEnd(); render(); }));
     }
     if (!playlist) {
       tail.push(el('p', { class: 'hint wide' }, m.kind === 'playlist'
         ? `Playlist with ${m.entries || '?'} videos, played by mpv as one card.${m.duration ? ` Length ${fmtSeek(m.duration)} + load allowance.` : ''}`
         : m.duration ? `Length from yt-dlp: ${fmtSeek(m.duration)} + ${loadPadMs(m) / 1000} s load allowance (applied to End).` : 'Press “Fetch info” to fill title, artist and the real length from yt-dlp. A playlist URL switches to playlist mode.'));
     }
-    const out = [section('mpv Media source', true, ...fields, el('div', { class: 'field wide' }, fetchBtn), info, ...tail)];
-    if (playlist) out.push(section(`Playlist${m.playlistTitle ? ` — ${m.playlistTitle}` : ''}`, true, pillList()));
+    const out = [section('mpv', 'mpv Media source', true, ...fields, el('div', { class: 'field wide' }, fetchBtn), fetchInfoEl, ...tail)];
+    if (playlist) out.push(section('playlist', `Playlist${m.playlistTitle ? ` — ${m.playlistTitle}` : ''}`, true, pillList()));
     return out;
   }
 
   // The playlist's songs as pills: drag (or ↑ ↓) to reorder, × to remove,
   // title and artist editable (they feed the music captions).
   let pillWrap = null, pillSummary = null;
+  let pillItems = [];                          // the songs as last drawn
+  let pillDrag = false, pillsStale = false;    // a lookup that returns during a drag redraws after it
   function pillList() {
+    pillDrag = false;
+    pillItems = [];
     pillWrap = el('div', { class: 'mpv-pills' });
     pillSummary = el('p', { class: 'hint' });
     renderPills();
@@ -766,12 +1030,17 @@ export function openInstanceModal(opts) {
     return el('div', { class: 'wide' }, pillSummary, pillWrap);
   }
   function renderPills() {
-    if (!pillWrap) return;
+    if (!pillWrap || !isPlaylistMode()) return;
+    pillsStale = pillDrag;
+    if (pillDrag) return;
     const m = c.mpv;
     const items = m.items;
+    // the focus stays with its song, also when that moved
     const act = document.activeElement;
-    const focus = act && pillWrap.contains(act) && act.tagName === 'INPUT'
-      ? { row: [...pillWrap.children].indexOf(act.closest('.mpv-pill')), field: act.placeholder, at: act.selectionStart } : null;
+    const [, row, part] = pillWrap.contains(act) ? (act.dataset.key || '').split('-') : [];
+    const focus = part ? { row: +row, it: pillItems[row], part, from: act.selectionStart, to: act.selectionEnd } : null;
+    const top = pillWrap.scrollTop;
+    pillItems = items.slice();
     pillWrap.innerHTML = '';
     let dragFrom = null;
     const move = (from, to) => {
@@ -785,29 +1054,37 @@ export function openInstanceModal(opts) {
       const grip = el('span', { class: 'grip', title: 'Drag to reorder' }, '⠿');
       grip.addEventListener('pointerdown', () => { row.draggable = true; });
       grip.addEventListener('pointerup', () => { row.draggable = false; });
-      row.addEventListener('dragstart', (e) => { dragFrom = i; row.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(i)); });
-      row.addEventListener('dragend', () => { row.draggable = false; row.classList.remove('dragging'); });
+      row.addEventListener('dragstart', (e) => { dragFrom = i; pillDrag = true; row.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(i)); });
+      row.addEventListener('dragend', () => { row.draggable = false; row.classList.remove('dragging'); pillDrag = false; if (pillsStale) renderPills(); });
       row.addEventListener('dragover', (e) => { if (dragFrom == null) return; e.preventDefault(); row.classList.add('over'); });
       row.addEventListener('dragleave', () => row.classList.remove('over'));
-      row.addEventListener('drop', (e) => { e.preventDefault(); e.stopPropagation(); const from = dragFrom; dragFrom = null; move(from, i); });
-      const titleIn = el('input', { type: 'text', placeholder: 'Title', title: 'Title' });
+      row.addEventListener('drop', (e) => { e.preventDefault(); e.stopPropagation(); const from = dragFrom; dragFrom = null; pillDrag = false; move(from, i); });
+      const titleIn = el('input', { type: 'text', placeholder: 'Title', title: 'Title', 'data-key': `pill-${i}-title` });
       titleIn.value = it.title || '';
       titleIn.addEventListener('input', () => { it.title = titleIn.value; });
-      const artistIn = el('input', { type: 'text', placeholder: 'Artist', title: 'Artist' });
+      const artistIn = el('input', { type: 'text', placeholder: 'Artist', title: 'Artist', 'data-key': `pill-${i}-artist` });
       artistIn.value = it.artist || '';
       artistIn.addEventListener('input', () => { it.artist = artistIn.value; });
       const len = el('span', { class: 'len', title: it.duration ? 'Length from yt-dlp (the card adds the load allowance)' : 'Length unknown' }, it.duration ? fmtSeek(it.duration) : it.error ? '⚠' : (it.lookedUp ? '?' : '…'));
-      const btn = (label, tip, fn, disabled) => { const b = el('button', { class: 'btn small ghost', type: 'button', title: tip }, label); b.disabled = !!disabled; b.onclick = fn; return b; };
+      const btn = (key, label, tip, fn, disabled) => { const b = el('button', { class: 'btn small ghost', type: 'button', title: tip, 'aria-label': tip, 'data-key': `pill-${i}-${key}` }, label); b.disabled = !!disabled; b.onclick = fn; return b; };
       row.append(grip, el('span', { class: 'num' }, String(i + 1)), titleIn, artistIn, len,
-        btn('↑', 'Move up', () => move(i, i - 1), i === 0),
-        btn('↓', 'Move down', () => move(i, i + 1), i === items.length - 1),
-        btn('×', 'Remove from the playlist', () => { items.splice(i, 1); mpvEnd(); renderPills(); }));
+        btn('up', '↑', 'Move up', () => move(i, i - 1), i === 0),
+        btn('down', '↓', 'Move down', () => move(i, i + 1), i === items.length - 1),
+        btn('del', '×', 'Remove from the playlist', () => { items.splice(i, 1); mpvEnd(); renderPills(); }));
       pillWrap.append(row);
     });
-    if (focus && pillWrap.children[focus.row]) {
-      const inp = [...pillWrap.children[focus.row].querySelectorAll('input')].find((i) => i.placeholder === focus.field);
-      if (inp) { inp.focus(); if (focus.at != null) inp.setSelectionRange(focus.at, focus.at); }
+    pillWrap.scrollTop = top;
+    if (focus) {
+      const at = items.includes(focus.it) ? items.indexOf(focus.it) : Math.min(focus.row, items.length - 1);
+      const get = (k) => pillWrap.querySelector(`[data-key="pill-${at}-${k}"]`);
+      let to = get(focus.part);
+      if (to?.disabled) to = get(focus.part === 'up' ? 'down' : 'up');   // reached the end of the list
+      if (!to || to.disabled) to = items.length ? get('del') : fetchBtn;
+      to.focus({ preventScroll: true });
+      if (focus.from != null) to.setSelectionRange(focus.from, focus.to);
+      if (at !== focus.row) to.scrollIntoView({ block: 'nearest' });
     }
+    refreshDigests();
     const unknown = items.filter((it) => !it.duration).length;
     const broken = items.filter((it) => it.error).length;
     pillSummary.className = 'hint' + (items.length ? '' : ' bad');
@@ -829,7 +1106,7 @@ export function openInstanceModal(opts) {
       if (o[key] && !names.includes(o[key])) sel.append(el('option', { value: o[key] }, `${o[key]} (not in scene)`));
       sel.value = o[key] || '';
       sel.addEventListener('change', () => { o[key] = sel.value; showPreview(); });
-      return el('div', { class: 'field' }, el('span', { class: 'flabel' }, label), sel);
+      return labelled({ key, label }, sel);
     };
     const tpl = (label, key, placeholder) => fieldInput({ key, label, type: 'text', placeholder, wide: true }, o[key], (val) => { o[key] = val; showPreview(); });
     const preview = el('p', { class: 'hint wide' });
@@ -864,7 +1141,7 @@ export function openInstanceModal(opts) {
         const inp = el('input', { type: 'text', list: listId, placeholder: 'Pick a png from the media folders, or type a full path' });
         inp.value = o.bugFile || '';
         inp.addEventListener('input', () => { o.bugFile = inp.value.trim().replace(/^"|"$/g, ''); });
-        return el('div', { class: 'field wide' }, el('span', { class: 'flabel' }, 'Bug image (empty = keep the image set in OBS)'), inp, list);
+        return labelled({ key: 'bugFile', label: 'Bug image (empty = keep the image set in OBS)', wide: true }, inp, inp, list);
       })(),
       sourceSelect('Programme title text source', 'titleSource'),
       sourceSelect('Programme subtitle text source', 'subtitleSource'),
@@ -880,35 +1157,50 @@ export function openInstanceModal(opts) {
       el('p', { class: 'hint wide' }, 'Placeholders: {title} {show} {episode} {season} {ep} {episode_title} {year} {name} {folder} {part}. Ads label also: {ad_name} {ad_number} {ad_count} {remaining} (time left in the break). Separators next to empty values are dropped, so one template works for shows and movies.'),
       preview);
     showPreview();
-    return section('On-screen graphics', o.enabled,
-      fieldInput({ label: 'Show a bug and programme titles (not over commercials or bumpers), and the ads label during commercials', type: 'checkbox' }, o.enabled, (val) => { o.enabled = val; fields.classList.toggle('hidden', !val); }),
+    previews.push(showPreview);
+    return section('overlay', 'On-screen graphics', o.enabled,
+      fieldInput({ key: 'enabled', label: 'Show a bug and programme titles (not over commercials or bumpers), and the ads label during commercials', type: 'checkbox' }, o.enabled, (val) => { o.enabled = val; fields.classList.toggle('hidden', !val); }),
       fields);
   }
 
+  // Show what is wrong on the field itself: its section open, the field focused.
+  function fail(message, sec, key, control = controlsOf(findField(sec, key))[0]) {
+    errorEl.textContent = message;
+    if (!control) return;
+    const d = control.closest('[data-sec]');
+    d.open = true;
+    openState.set(d.dataset.sec, true);
+    if (control.tagName !== 'BUTTON') { control.setAttribute('aria-invalid', 'true'); control.setAttribute('aria-describedby', 'modal-error'); }
+    control.focus();
+    control.scrollIntoView({ block: 'nearest' });
+  }
+
   function submit() {
+    if (closed) return;
     errorEl.textContent = '';
-    if (!Number.isFinite(c.start) || !Number.isFinite(end)) { errorEl.textContent = 'Start and end must be valid dates.'; return; }
-    if (end <= c.start) { errorEl.textContent = 'End must be after start.'; return; }
-    if (!Number.isFinite(c.offset)) { errorEl.textContent = 'Seek must look like h:mm:ss.'; return; }
-    if (!isTemplate && !layers.find((l) => l.id === c.layerId)) { errorEl.textContent = 'Pick a layer.'; return; }
-    if (c.kind === 'browser' && !/^\w+:\/\//.test(c.browser.url || '')) { errorEl.textContent = 'Enter a full URL (https://…).'; return; }
-    if (c.kind === 'text' && !(c.text.text || '').trim()) { errorEl.textContent = 'Enter the text to show.'; return; }
-    if (c.kind === 'countdown' && !Number.isFinite(parseCountdown(c.countdown.from))) { errorEl.textContent = 'Count down from must look like HH:MM:SS, MM:SS or SS.'; return; }
-    if (c.kind === 'mpv' && !(c.mpv.url || '').trim()) { errorEl.textContent = 'Enter a URL or file path to play.'; return; }
-    if (c.kind === 'mpv' && isPlaylistMode() && !c.mpv.items.length) { errorEl.textContent = 'The playlist has no songs left. Fetch it again or turn playlist mode off.'; return; }
+    body.querySelectorAll('[aria-invalid]').forEach((i) => i.removeAttribute('aria-invalid'));
+    // fields of a switched-off filter, Transform or graphics block are not used
+    for (const input of body.querySelectorAll('input')) {
+      const problem = input.closest('.hidden') ? '' : problemOf(input);
+      if (problem) { fail(problem, null, null, input); return; }
+    }
+    if (!isTemplate && !layers.find((l) => l.id === c.layerId)) { fail('Pick a layer.', 'instance', 'layer'); return; }
+    if (c.kind === 'browser' && !/^\w+:\/\//.test(c.browser.url || '')) { fail('Enter a full URL (https://…).', 'browser', 'url'); return; }
+    if (c.kind === 'text' && !(c.text.text || '').trim()) { fail('Enter the text to show.', 'text', 'text'); return; }
+    if (c.kind === 'countdown' && !Number.isFinite(parseCountdown(c.countdown.from))) { fail('Count down from must look like HH:MM:SS, MM:SS or SS.', 'countdown', 'from'); return; }
+    if (c.kind === 'mpv' && !(c.mpv.url || '').trim()) { fail('Enter a URL or file path to play.', 'mpv', 'url'); return; }
+    if (c.kind === 'mpv' && isPlaylistMode() && !c.mpv.items.length) { fail('The playlist has no songs left. Fetch it again or turn playlist mode off.', 'mpv', 'fetch'); return; }
+    if (c.kind === 'video' && !c.video.folder) { fail('Choose the folder to play videos from.', 'video', 'folder'); return; }
+    if (c.kind === 'video' && c.video.commercials !== 'none' && !c.video.adsFolder) { fail('Choose the commercials folder (or set Commercials to None).', 'video', 'adsFolder'); return; }
+    if (c.media?.mode === 'sequence') {
+      const r = c.repeat;
+      if (r.type === 'none' || (r.count != null && r.count < 2)) { fail('Sequencing needs at least two occurrences — set a repeat rule.', 'repeat', r.type === 'none' ? 'rtype' : 'count'); return; }
+    }
     if (c.kind === 'mpv' && !c.name) c.name = c.mpv.title || c.mpv.url;
     if (c.kind === 'video') {
-      if (!c.video.folder) { errorEl.textContent = 'Choose the folder to play videos from.'; return; }
-      if (c.video.commercials !== 'none' && !c.video.adsFolder) { errorEl.textContent = 'Choose the commercials folder (or set Commercials to None).'; return; }
-      if (splitError && (c.video.commercials === 'within_only' || c.video.commercials === 'both')) { errorEl.textContent = `Splits: ${splitError}`; return; }
       c.video = normalizeVideo(c.video);
       if (!c.name) c.name = lastPart(c.video.folder);
     }
-    if (c.media?.mode === 'sequence') {
-      const r = c.repeat;
-      if (r.type === 'none' || (r.count != null && r.count < 2)) { errorEl.textContent = 'Sequencing needs at least two occurrences — set a repeat rule.'; return; }
-    }
-    if (c.repeat.type === 'weekly' && !(c.repeat.days || []).length) { errorEl.textContent = 'Pick at least one weekday.'; return; }
     c.duration = end - c.start;
     c.repeat = normalizeRepeat(c.repeat);
     if (c.settings) c.settings.filters = (c.settings.filters || []).filter((f) => f.enabled);
@@ -919,9 +1211,10 @@ export function openInstanceModal(opts) {
   }
 
   render();
+  clean = stateOf();
   document.body.append(modal);
-  current = modal;
-  modal.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+  current = close;
+  document.addEventListener('keydown', onKey, true);
   modal.querySelector('input, select')?.focus();
   return modal;
 }

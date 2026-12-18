@@ -41,7 +41,9 @@ export function connectSocket(onMessage) {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     ws = new WebSocket(`${proto}://${location.host}/ws`);
     ws.onmessage = (ev) => {
-      try { onMessage(JSON.parse(ev.data)); } catch { /* ignore */ }
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      onMessage(msg);
     };
     ws.onclose = () => {
       onMessage({ type: 'socket', connected: false });

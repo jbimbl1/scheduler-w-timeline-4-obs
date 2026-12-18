@@ -7,16 +7,30 @@ import { DEFAULT_CAPTIONS } from './captions.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = path.join(__dirname, '..', 'data');
 
-function filePath(name) {
-  return path.join(DATA_DIR, `${name}.json`);
+function filePath(name, dir = DATA_DIR) {
+  return path.join(dir, `${name}.json`);
 }
 
-export function load(name, fallback) {
+// The saved value, or a copy of `fallback` when there is none. A file that is
+// there but cannot be read as JSON is copied aside first: the next save
+// would overwrite it.
+export function load(name, fallback, dir = DATA_DIR) {
+  const file = filePath(name, dir);
   try {
-    const raw = fs.readFileSync(filePath(name), 'utf8');
-    return JSON.parse(raw);
-  } catch {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') keepCorrupt(name, file, dir, err);
     return structuredClone(fallback);
+  }
+}
+
+function keepCorrupt(name, file, dir, err) {
+  const backup = path.join(dir, `${name}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+  try {
+    fs.copyFileSync(file, backup);
+    console.warn(`${file} could not be read (${err.message}); using the defaults. The old file was kept as ${backup}`);
+  } catch (copyErr) {
+    console.warn(`${file} could not be read (${err.message}); using the defaults. Keeping a copy failed too: ${copyErr.message}`);
   }
 }
 
