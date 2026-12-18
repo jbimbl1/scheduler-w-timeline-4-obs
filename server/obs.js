@@ -18,25 +18,42 @@ const MONITOR = {
   monitorAndOutput: 'OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT',
 };
 
+const RECONNECT_MS = 3000;
+
+// Events: 'status' (connection / stream state changed), 'connected' (a new
+// connection to OBS is up: nothing sent before it can be relied on).
 export class ObsBridge extends EventEmitter {
   constructor() {
     super();
-    this.obs = new OBSWebSocket();
     this.connected = false;
     this.streaming = false;
     this.config = null;
     this.reconnectTimer = null;
     this.lastError = null;
+    this.pending = new Set(); // reject functions of the requests in flight
+    this.obs = this.openSocket();
+  }
 
-    this.obs.on('ConnectionClosed', () => {
-      this.connected = false;
+  // Every connection attempt gets its own socket, and a socket that is no
+  // longer the current one is ignored: closing it on purpose is not a drop,
+  // and an attempt overtaken by a newer one cannot touch the state.
+  openSocket() {
+    const obs = new OBSWebSocket();
+    this.socketClosed = false;
+    obs.on('ConnectionClosed', () => {
+      if (this.obs !== obs) return;
+      this.socketClosed = true;
+      const dropped = this.connected;
+      this.setDown();
+      if (!dropped) return; // a failed attempt is reported by connect()
       this.emit('status', this.status());
       this.scheduleReconnect();
     });
-    this.obs.on('ConnectionError', (err) => {
-      this.lastError = err?.message || String(err);
+    obs.on('ConnectionError', (err) => {
+      if (this.obs === obs) this.lastError = err?.message || String(err);
     });
-    this.obs.on('StreamStateChanged', (data) => {
+    obs.on('StreamStateChanged', (data) => {
+      if (this.obs !== obs) return;
       const state = data.outputState || '';
       this.streaming = !!data.outputActive;
       this.streamStarting = state === 'OBS_WEBSOCKET_OUTPUT_STARTING';
@@ -47,6 +64,30 @@ export class ObsBridge extends EventEmitter {
       this.wasStarting = this.streamStarting;
       this.emit('status', { ...this.status(), ...(streamError ? { streamError } : {}) });
     });
+    return obs;
+  }
+
+  // Not connected: nothing is known about the stream any more, and requests
+  // in flight will never be answered (the library leaves them hanging, which
+  // would block the playout loop for good).
+  setDown() {
+    this.connected = false;
+    this.streaming = false;
+    this.streamStarting = false;
+    this.wasStarting = false;
+    const pending = [...this.pending];
+    this.pending.clear();
+    for (const reject of pending) reject(new Error('OBS connection closed'));
+  }
+
+  // Close the current socket on purpose and put a fresh one in its place.
+  async replaceSocket() {
+    const old = this.obs;
+    const was = this.connected;
+    this.obs = this.openSocket();
+    this.setDown();
+    if (was) this.emit('status', this.status());
+    try { await old.disconnect(); } catch { /* ignore */ }
   }
 
   status() {
@@ -58,22 +99,34 @@ export class ObsBridge extends EventEmitter {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect(this.config).catch(() => {});
-    }, 3000);
+    }, RECONNECT_MS);
+  }
+
+  cancelReconnect() {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
   }
 
   async connect({ host, port, password }) {
     this.config = { host, port, password };
-    try { await this.obs.disconnect(); } catch { /* ignore */ }
+    this.cancelReconnect();
+    this.replaceSocket(); // the old one closes in the background
+    const obs = this.obs;
     try {
-      await this.obs.connect(`ws://${host}:${port}`, password || undefined, { rpcVersion: 1 });
+      await obs.connect(`ws://${host}:${port}`, password || undefined, { rpcVersion: 1 });
+      if (this.obs !== obs) throw new Error('replaced by a newer connection');
+      const st = await this.request(obs, 'GetStreamStatus');
+      if (this.obs !== obs) throw new Error('replaced by a newer connection');
+      if (this.socketClosed) throw new Error('OBS connection closed');
       this.connected = true;
       this.lastError = null;
-      const st = await this.obs.call('GetStreamStatus');
       this.streaming = !!st.outputActive;
+      this.emit('connected');
       this.emit('status', this.status());
       return this.status();
     } catch (err) {
-      this.connected = false;
+      if (this.obs !== obs) throw err; // the newer attempt owns the state now
+      this.replaceSocket();
       this.lastError = err?.message || String(err);
       this.emit('status', this.status());
       this.scheduleReconnect();
@@ -83,10 +136,8 @@ export class ObsBridge extends EventEmitter {
 
   async disconnect() {
     this.config = null;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
-    try { await this.obs.disconnect(); } catch { /* ignore */ }
-    this.connected = false;
+    this.cancelReconnect();
+    await this.replaceSocket();
   }
 
   async testConnection({ host, port, password }) {
@@ -106,7 +157,16 @@ export class ObsBridge extends EventEmitter {
     if (!this.connected) throw new Error('OBS is not connected');
   }
 
-  call(name, args) { this.ensure(); return this.obs.call(name, args); }
+  call(name, args) { this.ensure(); return this.request(this.obs, name, args); }
+
+  // A request that fails when the connection goes away before the answer.
+  request(obs, name, args) {
+    return new Promise((resolve, reject) => {
+      this.pending.add(reject);
+      const done = (settle) => (value) => { this.pending.delete(reject); settle(value); };
+      obs.call(name, args).then(done(resolve), done(reject));
+    });
+  }
 
   async getScenes() {
     const res = await this.call('GetSceneList');

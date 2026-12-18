@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveActive, diffActive, pruneSchedule, resolveMedia, PAST_RETENTION_MS } from '../server/scheduler.js';
+import { Scheduler, resolveActive, diffActive, pruneSchedule, resolveMedia, PAST_RETENTION_MS } from '../server/scheduler.js';
 
 const clip = (id, layerId, start, duration, path = `${id}.mp4`, extra = {}) => ({
   id, layerId, start, duration, kind: 'media', media: { mode: 'file', path, name: path, type: 'video' }, ...extra,
@@ -115,4 +115,76 @@ test('video block: each programme part / commercial is its own start, with resum
   const r3 = diffActive(layers, [v], r2.next, resume.start + 500, files);
   assert.equal(r3.actions[0].media.seek, 10 * MIN);
   assert.equal(r3.actions[0].late, 500);
+});
+
+test('pruneSchedule keeps a counted series that still has airings to come', () => {
+  const start = new Date(2026, 10, 1, 20).getTime();
+  const clips = [clip('d', 'L1', start, 1000, undefined, { repeat: { type: 'daily', count: 30 } }), clip('w', 'L1', start, 1000, undefined, { repeat: { type: 'weekly', count: 4 } })];
+  const on = (day) => pruneSchedule({ layers: [], clips }, new Date(2026, 10, day).getTime()).clips.map((c) => c.id);
+  assert.deepEqual(on(5), ['d', 'w']);
+  assert.deepEqual(on(25), ['d']);
+  assert.deepEqual(on(40), []);
+});
+
+test('the parts of a split random card play the same file', () => {
+  const files = Array.from({ length: 50 }, (_, i) => ({ path: `/m/${i}.mp4`, name: `${i}.mp4`, type: 'video' }));
+  const random = (id, extra) => clip(id, 'L1', 0, 100, undefined, { media: { mode: 'random', path: '/m', type: 'folder' }, ...extra });
+  const file = (c, index) => resolveMedia({ clip: c, index, start: 0 }, files).name;
+  const indexes = [0, 1, 2, 3, 4];
+  const whole = indexes.map((i) => file(random('a'), i));
+  assert.deepEqual(indexes.map((i) => file(random('b', { seedId: 'a' }), i)), whole);
+  assert.notDeepEqual(indexes.map((i) => file(random('b'), i)), whole);
+});
+
+// A scheduler on one browser layer whose loads fail while `obs.broken` is set.
+function failing() {
+  const tries = [];
+  const obs = {
+    connected: true, broken: true, isMediaKind: () => false,
+    async loadBrowser(name, browser) { tries.push(browser.url); if (obs.broken) throw new Error('nope'); },
+    async applyAudio() {}, async applyFilters() {}, async applyTransform() {}, async setItemEnabled() {},
+  };
+  const web = (url) => ({ id: 'w', layerId: 'L1', kind: 'browser', start: 0, duration: 1e6, browser: { url } });
+  const schedule = { layers: [{ id: 'L1', sourceName: 'Web', inputKind: 'browser_source', sceneItemId: 1 }], clips: [web('one')] };
+  const errors = [];
+  const s = new Scheduler({ obs, getSchedule: () => schedule, getScene: () => 'S', log: { info() {}, warn() {}, error: (m) => errors.push(m) } });
+  return { s, obs, schedule, web, tries, errors };
+}
+
+test('a start that fails is retried every 5 s, not on every tick', async () => {
+  const { s, obs, tries, errors } = failing();
+  for (let t = 0; t < 5000; t += 100) await s.tick(t);
+  assert.equal(tries.length, 1);
+  assert.equal(errors.length, 1);
+  await s.tick(5000);
+  assert.equal(tries.length, 2);
+  obs.broken = false;
+  await s.tick(5100);
+  assert.equal(tries.length, 2);
+  await s.tick(10000);
+  await s.tick(20000);
+  assert.equal(tries.length, 3, 'it worked, so it is not sent again');
+  assert.ok(s.activeState().L1);
+});
+
+test('a changed card, or a reset, is tried at once after a failure', async () => {
+  const { s, schedule, web, tries } = failing();
+  await s.tick(0);
+  schedule.clips = [web('two')];
+  await s.tick(100);
+  await s.tick(200);
+  assert.deepEqual(tries, ['one', 'two']);
+  s.reset();
+  await s.tick(300);
+  assert.deepEqual(tries, ['one', 'two', 'two']);
+});
+
+test('what was sent before a reset() in the middle of a tick is sent again', async () => {
+  const { s, obs, tries } = failing();
+  obs.broken = false;
+  obs.applyAudio = async () => { if (tries.length === 1) s.reset(); };
+  await s.tick(0);
+  await s.tick(100);
+  await s.tick(200);
+  assert.equal(tries.length, 2);
 });

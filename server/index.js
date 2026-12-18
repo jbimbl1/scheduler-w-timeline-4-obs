@@ -5,9 +5,9 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { load, save, DEFAULT_CONFIG, DEFAULT_SCHEDULE, DEFAULT_TEMPLATES } from './store.js';
-import { scanFolders, isInsideFolders, applyCachedDurations, probeMissingDurations, probeDuration } from './media.js';
+import { MediaLibrary, isInsideFolders, probeDuration } from './media.js';
 import { ObsBridge } from './obs.js';
-import { Scheduler, pruneSchedule } from './scheduler.js';
+import { Scheduler, pruneSchedule, rebuildLayers } from './scheduler.js';
 import { CaptionRunner, sanitizeCaptions, cleanTitle, splitArtistTitle } from './captions.js';
 import { probeUrl } from './ytdlp.js';
 
@@ -18,9 +18,13 @@ let config = load('config', DEFAULT_CONFIG);
 config.captions = sanitizeCaptions(config.captions);
 let schedule = load('schedule', DEFAULT_SCHEDULE);
 let templates = load('templates', DEFAULT_TEMPLATES);
-let mediaCache = [];
-let durationCache = load('durations', {});
-let probing = null;
+const durationCache = load('durations', {});
+const library = new MediaLibrary({
+  getFolders: () => config.mediaFolders || [],
+  durations: durationCache,
+  saveDurations: () => save('durations', durationCache),
+  onChange: () => broadcast({ type: 'media', count: library.files.length }),
+});
 
 const obs = new ObsBridge();
 const captions = new CaptionRunner({ obs, getScene: () => config.scene });
@@ -28,7 +32,7 @@ const scheduler = new Scheduler({
   obs,
   getSchedule: () => schedule,
   getScene: () => config.scene,
-  getMedia: () => mediaCache,
+  getMedia: () => library.files,
   onPlayout: (active) => broadcast({ type: 'playout', active }),
   captions,
   getCaptions: () => config.captions,
@@ -56,24 +60,12 @@ wss.on('connection', (ws) => {
 });
 
 obs.on('status', (st) => broadcast({ type: 'status', ...st }));
+// OBS may have been restarted: send it everything that should be playing again
+obs.on('connected', () => { scheduler.reset(); captions.reset(); });
 
 // ---------- helpers ----------
 const ok = (res, data = {}) => res.json({ ok: true, ...data });
 const fail = (res, err, code = 400) => res.status(code).json({ ok: false, error: err?.message || String(err) });
-
-async function rescanMedia() {
-  mediaCache = await scanFolders(config.mediaFolders || []);
-  const missing = applyCachedDurations(mediaCache, durationCache);
-  broadcast({ type: 'media', count: mediaCache.length });
-  if (missing.length && !probing) {
-    // read lengths in the background; clients get a 'media' message when done
-    probing = probeMissingDurations(missing, durationCache, { concurrency: 3 })
-      .then((changed) => { if (changed) { save('durations', durationCache); broadcast({ type: 'media', count: mediaCache.length }); } })
-      .catch((err) => console.warn('duration probe:', err.message))
-      .finally(() => { probing = null; });
-  }
-  return mediaCache;
-}
 
 async function connectObs() {
   if (!config.setupComplete) return;
@@ -85,38 +77,16 @@ async function connectObs() {
   }
 }
 
-function layerFromSource(src, existing) {
-  return {
-    id: existing?.id || `layer_${src.sceneItemId}`,
-    sceneItemId: src.sceneItemId,
-    sourceName: src.sourceName,
-    inputKind: src.inputKind,
-    isGroup: src.isGroup,
-    color: existing?.color || null,
-    autoHide: existing?.autoHide ?? true,
-  };
-}
-
 // Rebuild layers from the OBS scene, keeping clips attached by source name.
 async function syncLayers() {
   const sources = await obs.getSceneSources(config.scene);
-  const byName = new Map(schedule.layers.map((l) => [l.sourceName, l]));
-  const layers = sources.map((src) => layerFromSource(src, byName.get(src.sourceName)));
-  const layerIds = new Set(layers.map((l) => l.id));
-  const idRemap = new Map();
-  for (const l of schedule.layers) {
-    const match = layers.find((n) => n.sourceName === l.sourceName);
-    if (match && match.id !== l.id) idRemap.set(l.id, match.id);
-  }
-  const clips = schedule.clips
-    .map((c) => (idRemap.has(c.layerId) ? { ...c, layerId: idRemap.get(c.layerId) } : c))
-    .filter((c) => layerIds.has(c.layerId));
+  const { layers, clips, removed } = rebuildLayers(schedule, sources);
   schedule = { layers, clips };
   save('schedule', schedule);
   scheduler.reset();
   captions.reset();
   broadcast({ type: 'schedule', schedule });
-  return schedule;
+  return { schedule, removed };
 }
 
 // ---------- config ----------
@@ -136,10 +106,12 @@ app.post('/api/config', async (req, res) => {
     setupComplete: true,
   };
   const sceneChanged = next.scene !== config.scene;
+  const obsChanged = ['host', 'port', 'password'].some((k) => String(next.obs[k]) !== String(config.obs?.[k] ?? ''));
   config = next;
   save('config', config);
-  await connectObs();
-  await rescanMedia();
+  // reconnecting restarts what is playing, so only when there is a reason to
+  if (obsChanged || !obs.connected) await connectObs();
+  await library.rescan();
   if (obs.connected && (sceneChanged || schedule.layers.length === 0) && config.scene) {
     try { await syncLayers(); } catch (err) { console.warn('sync after config:', err.message); }
   }
@@ -203,8 +175,8 @@ app.post('/api/obs/stream', async (req, res) => {
 
 // ---------- media ----------
 app.get('/api/media', async (req, res) => {
-  if (req.query.refresh === '1' || !mediaCache.length) await rescanMedia();
-  ok(res, { media: mediaCache, folders: config.mediaFolders });
+  const media = req.query.refresh === '1' ? await library.rescan() : await library.list();
+  ok(res, { media, folders: config.mediaFolders });
 });
 
 // On-demand length of one file (used when a card is dropped before the
@@ -212,7 +184,7 @@ app.get('/api/media', async (req, res) => {
 app.get('/api/media/duration', async (req, res) => {
   const p = String(req.query.path || '');
   if (!p || !isInsideFolders(p, config.mediaFolders)) return res.status(403).json({ ok: false, error: 'outside media folders' });
-  const entry = mediaCache.find((m) => m.path === p);
+  const entry = library.files.find((m) => m.path === p);
   if (entry && entry.duration != null) return ok(res, { duration: entry.duration });
   const ms = await probeDuration(p);
   if (entry) { entry.duration = ms; durationCache[`${entry.path}|${entry.size}|${Math.round(entry.mtime)}`] = ms; save('durations', durationCache); }
@@ -239,7 +211,7 @@ app.put('/api/schedule', (req, res) => {
 });
 
 app.post('/api/schedule/sync', async (req, res) => {
-  try { ok(res, { schedule: await syncLayers() }); } catch (err) { fail(res, err); }
+  try { ok(res, await syncLayers()); } catch (err) { fail(res, err); }
 });
 
 // ---------- templates ----------
@@ -289,6 +261,6 @@ server.listen(PORT, async () => {
   console.log('Keep this window open while scheduling. Press Ctrl+C to stop.');
   openBrowser(`http://localhost:${PORT}`);
   await connectObs();
-  await rescanMedia();
+  await library.rescan();
   scheduler.start();
 });

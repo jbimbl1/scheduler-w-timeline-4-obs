@@ -4,6 +4,7 @@
 import { occurrencesBetween, isRepeating } from '/shared/occurrences.js';
 import { programTitle } from '/shared/video-plan.js';
 import { closePlaylistGaps, reorderPlaylistCard, playlistCards } from '/shared/mpv-playlist.js';
+import { TYPE_ICONS } from './type-icons.js';
 
 // A programme part on a Video Instance card is labelled with exactly what the
 // app sends to program_title for it (the title template, in capitals).
@@ -27,26 +28,35 @@ const MAX_SPAN = 7 * DAY;
 const ZOOM_LEVELS = [30 * SEC, MIN, 2 * MIN, 5 * MIN, 10 * MIN, 15 * MIN, 30 * MIN, HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 3 * DAY, 7 * DAY];
 const TICK_STEPS = [SEC, 2 * SEC, 5 * SEC, 10 * SEC, 15 * SEC, 30 * SEC, MIN, 2 * MIN, 5 * MIN, 10 * MIN, 15 * MIN, 30 * MIN, HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY];
 
-const HEADER_W = 170;
+const HEADER_W = 184;
 const TOGGLE_W = 30;   // per-layer auto-hide switch in the header
 const LABEL_H = 26;
 const RULER_H = 34;
-const TRACK_H = 64;
+const TRACK_H = 88;
 const MIN_TRACK_H = 40;
 const PIN_FRACTION = 0.22;
 const SNAP_PX = 8;
 const EDGE_PX = 7;
-const BADGE_R = 9;
+const BADGE_R = 8;
+const BADGE_INSET = 3;     // gap between the × badge and the card's top / right edge
+const BADGE_ROOM = 22;     // text keeps this clear beside a visible badge
 const PAD_R = 3;   // card corner radius
 const MIN_CARD_PX = 8;
-const TOOLTIP_BELOW_PX = 90;   // cards narrower than this get a hover tooltip
+const TOOLTIP_MAX_W = 480;
+const ICON_PX = 12;
+const TRACKS_FOOT = 28;    // free space under the last layer (the pin's foot)
+const SCROLLBAR_W = 10;
+const SCROLL_EDGE_PX = 24; // dragging this close to the top / bottom scrolls the layers
+const SCROLL_STEP_PX = 8;  // ...by this much per frame
+const VIDEO_HEAD_H = 20;   // name strip of a video card
+const VIDEO_FOOT_H = 16;   // its time strip
 
 const COLORS = {
   video: { fill: '#2f58b8', edge: '#6f9bff', text: '#eaf0ff' },
   image: { fill: '#23804f', edge: '#5fd396', text: '#e8fff1' },
   audio: { fill: '#6b43c9', edge: '#b08cff', text: '#f1e9ff' },
-  folder: { fill: '#b8641f', edge: '#ffb067', text: '#fff3e8' },
-  browser: { fill: '#1f8a9e', edge: '#5fd6ea', text: '#e8fbff' },
+  folder: { fill: '#a3561a', edge: '#ffb067', text: '#fff3e8' },
+  browser: { fill: '#1a7688', edge: '#5fd6ea', text: '#e8fbff' },
   text: { fill: '#a8326f', edge: '#ff7ab8', text: '#fff0f7' },
   countdown: { fill: '#b03a3a', edge: '#ff8a7a', text: '#fff0ee' },
   show: { fill: '#4a5563', edge: '#9aa6b8', text: '#f2f5f9' },
@@ -66,13 +76,33 @@ function fmtDay(t) {
   return new Date(t).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 }
 function startOfLocalDay(t) { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); }
+
+// Ruler ticks every `step` from just before `from` up to `to`. Days are 23 or
+// 25 hours long when the clocks change, so every local day is walked on its
+// own: steps of hours sit on clock hours, shorter ones count from midnight.
+function* dayTicks(step, from, to) {
+  for (let day = startOfLocalDay(from); day <= to;) {
+    const d = new Date(day);
+    const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+    if (step > HOUR) {
+      for (let h = 0; h < 24; h += step / HOUR) {
+        const t = h ? new Date(d.getFullYear(), d.getMonth(), d.getDate(), h).getTime() : day;
+        if (h && new Date(t).getHours() !== h) continue;   // an hour the clocks skip
+        if (t + step > from && t <= to) yield t;
+      }
+    } else {
+      for (let t = day + Math.max(0, Math.floor((from - day) / step)) * step; t < next && t <= to; t += step) yield t;
+    }
+    day = next;
+  }
+}
 export function fmtDur(ms) {
   const s = Math.round(ms / 1000);
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
   return h ? `${h}h${pad2(m)}m${pad2(r)}s` : m ? `${m}m${pad2(r)}s` : `${r}s`;
 }
 export function describeSpan(ms) {
-  if (ms >= DAY) return `${+(ms / DAY).toFixed(1)}d`;
+  if (ms >= DAY) { const d = +(ms / DAY).toFixed(1); return d === 1 ? '24h' : `${d}d`; }
   if (ms >= HOUR) return `${+(ms / HOUR).toFixed(1)}h`;
   if (ms >= MIN) return `${+(ms / MIN).toFixed(1)}m`;
   return `${Math.round(ms / SEC)}s`;
@@ -85,12 +115,52 @@ export function clipColorKey(clip) {
   if (m.mode === 'sequence' || m.mode === 'random') return 'folder';
   return m.type || 'other';
 }
+// Only these can start part-way in; a seek means nothing for a text, a page,
+// an image, a shown source or a Video Instance (it plans its own content).
+function canSeek(clip) {
+  if (clip.kind === 'mpv' || clip.kind === 'countdown') return true;
+  return (!clip.kind || clip.kind === 'media') && !!clip.media && clip.media.type !== 'image';
+}
+const seekOf = (clip) => (canSeek(clip) && clip.offset > 0 ? Math.round(clip.offset) : 0);
+
+// The glyph of a card's type (none for media files and folders).
+const iconPaths = new Map();
+function iconPath(key) {
+  if (!TYPE_ICONS[key]) return null;
+  if (!iconPaths.has(key)) iconPaths.set(key, new Path2D(TYPE_ICONS[key]));
+  return iconPaths.get(key);
+}
+
+// Text cut with "…" to a width. Remembered, because the same labels are drawn
+// again every frame. `chars` is how much of the text is left.
+const fitCache = new Map();
+function fitString(ctx, text, maxW) {
+  const t = String(text ?? '');
+  const max = Math.floor(maxW);
+  const key = `${max}|${ctx.font}|${t}`;
+  let fit = fitCache.get(key);
+  if (fit) return fit;
+  if (ctx.measureText(t).width <= max) fit = { text: t, cut: false, chars: t.length };
+  else {
+    let lo = 0, hi = t.length - 1;   // the longest start that fits with the "…"
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(t.slice(0, mid) + '…').width <= max) lo = mid; else hi = mid - 1;
+    }
+    if (/[\uD800-\uDBFF]/.test(t[lo - 1] || '')) lo--;   // never half an emoji
+    const head = t.slice(0, Math.max(0, lo)).trimEnd();
+    fit = { text: head ? head + '…' : '', cut: true, chars: head.length };
+  }
+  if (fitCache.size > 5000) fitCache.clear();
+  fitCache.set(key, fit);
+  return fit;
+}
 
 export class Timeline {
   constructor(canvas, handlers = {}, options = {}) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
-    this.h = handlers;              // onChange, onSelect, onEdit, onContext, onDrop, onZoom, describe
+    this.h = handlers;              // onChange, onSelect, onEdit, onContext, onDrop, onZoom, onView, onHistory, describe
     this.static = !!options.static;
     this.origin = options.origin ?? startOfLocalDay(Date.now());
     this.layers = [];
@@ -101,6 +171,7 @@ export class Timeline {
     this.span = options.span ?? DEFAULT_SPAN;
     this.defaultSpan = this.span;
     this.offset = 0;                // pan relative to "now" (ms)
+    this.scrollY = 0;               // layers scrolled off the top (px)
     this.history = [];
     this.future = [];
     this.drag = null;
@@ -120,6 +191,7 @@ export class Timeline {
     this.lastDrawNow = null;
     const loop = () => {
       if (this.canvas.isConnected && this.canvas.offsetParent !== null) {
+        this.autoScroll();
         // The pin is fixed and the content slides, so measure how far the
         // content has moved (in pixels) since the last frame: a fraction of a
         // pixel every ~40 s at the 24 h zoom, every frame when zoomed right in.
@@ -134,14 +206,26 @@ export class Timeline {
 
   // ------------------------------------------------------------ data
   setSchedule({ layers, clips }, { keepHistory = true } = {}) {
-    this.dirty = true;
+    if (this.editDrag()) this.drag = null;   // the new schedule wins over a half-done drag
     this.layers = layers || [];
     this.clips = (clips || []).map((c) => ({ ...c }));
-    for (const id of [...this.selection]) if (!this.clips.find((c) => c.id === id)) this.selection.delete(id);
     if (!keepHistory) { this.history = []; this.future = []; }
+    this.refreshSelection();
+    this.historyChanged();
+  }
+  // A copy, so a save that waits a moment never picks up the half-way
+  // positions of a drag started meanwhile (during one: the state before it).
+  schedule() {
+    return { layers: structuredClone(this.layers), clips: this.editDrag() ? JSON.parse(this.lastSnap) : structuredClone(this.clips) };
+  }
+  // After the cards were swapped as a whole: forget selected ones that are gone.
+  refreshSelection() {
+    this.dirty = true;
+    this.occCache = null;
+    const ids = new Set(this.clips.map((c) => c.id));
+    for (const id of [...this.selection]) if (!ids.has(id)) this.selection.delete(id);
     this.h.onSelect?.(this.selected());
   }
-  schedule() { return { layers: this.layers, clips: this.clips }; }
   selected() { return this.clips.filter((c) => this.selection.has(c.id)); }
   setPlaying(map) { this.playing = map || {}; this.dirty = true; }
   clipById(id) { return this.clips.find((c) => c.id === id); }
@@ -152,7 +236,9 @@ export class Timeline {
     this.history.push(snap);
     if (this.history.length > 60) this.history.shift();
     this.future = [];
+    this.historyChanged();
   }
+  historyChanged() { this.h.onHistory?.({ canUndo: this.history.length > 0, canRedo: this.future.length > 0 }); }
   commit(snapBefore) {
     this.dirty = true;
     if (snapBefore !== this.snapshot()) {
@@ -160,22 +246,42 @@ export class Timeline {
       this.h.onChange?.(this.schedule());
     }
   }
-  undo() {
-    this.dirty = true;
-    if (!this.history.length) return;
-    this.future.push(this.snapshot());
-    this.clips = JSON.parse(this.history.pop());
-    this.h.onChange?.(this.schedule());
-  }
-  redo() {
-    this.dirty = true;
-    if (!this.future.length) return;
-    this.history.push(this.snapshot());
-    this.clips = JSON.parse(this.future.pop());
+  undo() { this.stepHistory(this.history, this.future); }
+  redo() { this.stepHistory(this.future, this.history); }
+  stepHistory(from, to) {
+    this.dropEditDrag();
+    if (!from.length) return;
+    to.push(this.snapshot());
+    this.clips = JSON.parse(from.pop());
+    this.refreshSelection();
+    this.historyChanged();
     this.h.onChange?.(this.schedule());
   }
 
+  // ------------------------------------------------------------ drags
+  isDragging() { return !!this.drag; }
+  // The drag when it is one that changes cards (move or trim), else null.
+  editDrag() { return this.drag?.orig ? this.drag : null; }
+  // Drop the drag and put everything back as it was before it.
+  // Returns true when there was one.
+  cancelDrag() {
+    const d = this.drag;
+    if (!d) return false;
+    this.drag = null;
+    this.dirty = true;
+    if (d.mode === 'pan') { this.offset = d.offset0; this.viewChanged(); }
+    else if (d.mode === 'vscroll') this.scrollTo(d.scroll0);
+    else {
+      if (d.mode === 'marquee') this.selection = d.selBefore; else this.clips = JSON.parse(this.lastSnap);
+      this.refreshSelection();
+    }
+    return true;
+  }
+  // Called before anything else changes the cards.
+  dropEditDrag() { if (this.editDrag()) this.cancelDrag(); }
+
   addClips(list) {
+    this.dropEditDrag();
     const before = this.snapshot();
     this.clips.push(...list);
     this.selection = new Set(list.map((c) => c.id));
@@ -183,6 +289,7 @@ export class Timeline {
     this.h.onSelect?.(this.selected());
   }
   deleteSelected() {
+    this.dropEditDrag();
     if (!this.selection.size) return;
     const before = this.snapshot();
     const removed = this.clips.filter((c) => this.selection.has(c.id));
@@ -193,6 +300,7 @@ export class Timeline {
     this.h.onSelect?.([]);
   }
   deleteClip(id) {
+    this.dropEditDrag();
     const before = this.snapshot();
     const removed = this.clips.filter((c) => c.id === id);
     this.clips = this.clips.filter((c) => c.id !== id);
@@ -201,15 +309,26 @@ export class Timeline {
     this.commit(before);
     this.h.onSelect?.(this.selected());
   }
+  // The copies go right after the selection as a whole, keeping their spacing.
   duplicateSelected() {
+    this.dropEditDrag();
     const sel = this.selected();
     if (!sel.length) return;
     const before = this.snapshot();
-    const groupMap = new Map();
+    const span = Math.max(...sel.map((c) => c.start + c.duration)) - Math.min(...sel.map((c) => c.start));
+    const idMap = new Map();
+    // cards that shared a group, playlist or random seed share a new one
+    const remap = (copy, field, prefix) => {
+      if (!copy[field]) return;
+      const k = `${field}:${copy[field]}`;
+      if (!idMap.has(k)) idMap.set(k, uid(prefix));
+      copy[field] = idMap.get(k);
+    };
     const copies = sel.map((c) => {
-      const copy = { ...c, id: uid(), start: c.start + c.duration };
-      if (c.groupId) { if (!groupMap.has(c.groupId)) groupMap.set(c.groupId, uid('g')); copy.groupId = groupMap.get(c.groupId); }
-      if (c.playlistId) { const k = `pl:${c.playlistId}`; if (!groupMap.has(k)) groupMap.set(k, uid('pl')); copy.playlistId = groupMap.get(k); }
+      const copy = { ...structuredClone(c), id: uid(), start: c.start + span };
+      remap(copy, 'groupId', 'g');
+      remap(copy, 'playlistId', 'pl');
+      remap(copy, 'seedId', 'c');
       return copy;
     });
     this.clips.push(...copies);
@@ -220,31 +339,56 @@ export class Timeline {
   // Split a clip at absolute time `at` within occurrence `occ` (defaults to the base occurrence).
   // The right half keeps playing from where the split happened (seek offset).
   splitClip(clip, at, occ = null) {
+    const before = this.snapshot();
+    this.cutClip(clip, at, occ);
+    this.commit(before);
+  }
+  // One undo step for the whole selection.
+  splitSelectedAtNow() {
+    this.dropEditDrag();
+    const now = this.now();
+    const before = this.snapshot();
+    for (const c of this.selected()) {
+      const occ = occurrencesBetween(c, now, now + 1)[0];
+      if (occ) this.cutClip(c, now, occ);
+    }
+    this.commit(before);
+  }
+  cutClip(clip, at, occ) {
     const occStart = occ ? occ.start : clip.start;
     const rel = Math.round(at - occStart);
     if (rel <= 0 || rel >= clip.duration) return;
-    const before = this.snapshot();
-    const right = { ...clip, id: uid(), start: clip.start + rel, duration: clip.duration - rel, offset: (clip.offset || 0) + rel };
+    // a random folder picks by seed: both halves must keep playing the same file
+    if (clip.kind !== 'video') clip.seedId = clip.seedId || clip.id;
+    clip.offset = seekOf(clip);
+    const right = { ...structuredClone(clip), id: uid(), start: clip.start + rel, duration: clip.duration - rel, offset: canSeek(clip) ? clip.offset + rel : 0 };
     clip.duration = rel;
     this.clips.push(right);
-    this.commit(before);
-  }
-  splitSelectedAtNow() {
-    const now = this.now();
-    for (const c of this.selected()) {
-      const occ = occurrencesBetween(c, now, now + 1)[0];
-      if (occ) this.splitClip(c, now, occ);
-    }
   }
   updateClip(id, patch) {
     const clip = this.clipById(id);
     if (!clip) return;
+    const d = this.editDrag();
+    if (d) {
+      // A dropped file's length can arrive while a card is being dragged: it
+      // goes in underneath, as its own undo step, and the drag carries on.
+      const base = JSON.parse(this.lastSnap);
+      this.pushHistory(this.lastSnap);
+      Object.assign(base.find((c) => c.id === id) || {}, patch);
+      this.lastSnap = JSON.stringify(base);
+      Object.assign(clip, patch);
+      if (d.orig.has(id)) Object.assign(d.orig.get(id), patch);
+      this.dirty = true;
+      this.h.onChange?.(this.schedule());
+      return;
+    }
     const before = this.snapshot();
     Object.assign(clip, patch);
     this.commit(before);
   }
   // Swap one clip for several (an MPV playlist card edited into playlist mode).
   replaceWith(id, list) {
+    this.dropEditDrag();
     const i = this.clips.findIndex((c) => c.id === id);
     if (i < 0) return;
     const before = this.snapshot();
@@ -253,6 +397,7 @@ export class Timeline {
     this.commit(before);
   }
   replaceClip(id, next) {
+    this.dropEditDrag();
     const i = this.clips.findIndex((c) => c.id === id);
     if (i < 0) return;
     const before = this.snapshot();
@@ -294,23 +439,27 @@ export class Timeline {
   // ------------------------------------------------------------ geometry
   now() { return this.static ? this.origin : Date.now(); }
   get trackX() { return HEADER_W; }
-  get trackW() { return Math.max(50, this.w - HEADER_W - 4); }
+  get trackW() { return Math.max(50, this.w - HEADER_W - 4 - (this.maxScroll ? SCROLLBAR_W + 2 : 0)); }
   get rulerY() { return LABEL_H; }
   get tracksY() { return LABEL_H + RULER_H; }
   get trackH() {
     const n = Math.max(1, this.layers.length);
-    const avail = this.hgt - this.tracksY - 28;
+    const avail = this.hgt - this.tracksY - TRACKS_FOOT;
     return Math.max(MIN_TRACK_H, Math.min(TRACK_H, Math.floor(avail / n)));
   }
-  get tracksBottom() { return this.tracksY + this.layers.length * this.trackH; }
+  // Where the first layer starts and the last one ends on screen: the layers
+  // scroll under the ruler when they do not all fit.
+  get tracksTop() { return this.tracksY - this.scrollY; }
+  get tracksBottom() { return this.tracksTop + this.layers.length * this.trackH; }
+  get maxScroll() { return Math.max(0, this.layers.length * this.trackH + TRACKS_FOOT - (this.hgt - this.tracksY)); }
   get pxPerMs() { return this.trackW / this.span; }
-  get viewStart() { return this.now() - this.span * (this.static ? 0.04 : PIN_FRACTION) + this.offset; }
+  get viewStart() { return this.now() - this.span * this.pinFraction + this.offset; }
   get viewEnd() { return this.viewStart + this.span; }
   timeToX(t) { return this.trackX + (t - this.viewStart) * this.pxPerMs; }
   xToTime(x) { return this.viewStart + (x - this.trackX) / this.pxPerMs; }
   layerAtY(y) {
     if (y < this.tracksY) return -1;
-    const i = Math.floor((y - this.tracksY) / this.trackH);
+    const i = Math.floor((y - this.tracksTop) / this.trackH);
     return i >= 0 && i < this.layers.length ? i : -1;
   }
   layerIndex(layerId) { return this.layers.findIndex((l) => l.id === layerId); }
@@ -330,7 +479,7 @@ export class Timeline {
     if (li < 0) return null;
     const x1 = this.timeToX(occ.start);
     const x2 = this.timeToX(occ.end);
-    const y = this.tracksY + li * this.trackH + 7;
+    const y = this.tracksTop + li * this.trackH + 7;
     // Never thinner than MIN_CARD_PX so short clips (a 13 s sting at the 24 h
     // zoom is 0.2 px) stay visible and grabbable.
     return { x: x1, y, w: Math.max(MIN_CARD_PX, x2 - x1), h: this.trackH - 14, li, trueW: x2 - x1 };
@@ -338,26 +487,80 @@ export class Timeline {
 
   // "♫ 3/12 " for the third of twelve cards of an MPV playlist
   playlistMark(clip) {
-    const run = playlistCards(this.clips, clip.playlistId, clip.layerId);
+    const key = `${clip.playlistId}|${clip.layerId}`;
+    let run = this.runCache?.get(key);   // looked up once per redraw, not per card
+    if (!run) { run = playlistCards(this.clips, clip.playlistId, clip.layerId); this.runCache?.set(key, run); }
     return `♫ ${run.findIndex((c) => c.id === clip.id) + 1}/${run.length} `;
   }
 
+  // The × badge sits inside the card's top right corner: always on wide cards,
+  // on hover or selection on narrow ones. Drawing and clicking both ask here,
+  // so a badge that does not show can never delete.
+  badgeVisible(occ, r) {
+    if (r.w >= 96) return true;
+    return r.w >= 27 && (this.selection.has(occ.clip.id) || this.isHovered(occ));
+  }
+  badgeCentre(r) { return { x: r.x + r.w - BADGE_INSET - BADGE_R, y: r.y + BADGE_INSET + BADGE_R }; }
+  isHovered(occ) { const h = this.hover?.occ; return !!h && h.clip.id === occ.clip.id && h.index === occ.index; }
+
   // ------------------------------------------------------------ zoom / pan
+  get pinFraction() { return this.static ? 0.04 : PIN_FRACTION; }
   setSpan(span, anchorX) {
-    this.dirty = true;
     span = Math.min(MAX_SPAN, Math.max(MIN_SPAN, span));
-    const anchorT = anchorX != null ? this.xToTime(anchorX) : null;
+    if (anchorX != null) {
+      this.offset += (this.span - span) * ((anchorX - this.trackX) / this.trackW - this.pinFraction);
+      // zooming around the pin leaves it home, not a fraction of a ms away
+      if (Math.abs(this.offset) < 1) this.offset = 0;
+    }
     this.span = span;
-    if (anchorT != null) this.offset += anchorT - this.xToTime(anchorX);
     this.h.onZoom?.(this.span);
+    this.viewChanged();
   }
+  // To the next level in or out, around Now while it shows, else the middle.
   zoomStep(dir) {
-    const i = ZOOM_LEVELS.findIndex((z) => z >= this.span - 1);
-    const next = ZOOM_LEVELS[Math.min(ZOOM_LEVELS.length - 1, Math.max(0, (i < 0 ? ZOOM_LEVELS.length - 1 : i) + dir))];
-    this.setSpan(next, this.timeToX(this.now()));
+    const next = dir > 0 ? ZOOM_LEVELS.find((z) => z > this.span * 1.001) ?? MAX_SPAN
+      : ZOOM_LEVELS.findLast((z) => z < this.span * 0.999) ?? MIN_SPAN;
+    const nowX = this.timeToX(this.now());
+    const visible = nowX >= this.trackX && nowX <= this.trackX + this.trackW;
+    this.setSpan(next, visible ? nowX : this.trackX + this.trackW / 2);
   }
-  resetZoom() { this.dirty = true; this.span = this.defaultSpan; this.offset = 0; this.h.onZoom?.(this.span); }
-  goToNow() { this.offset = 0; this.dirty = true; }
+  resetZoom() { this.span = this.defaultSpan; this.offset = 0; this.h.onZoom?.(this.span); this.viewChanged(); }
+  goToNow() { this.offset = 0; this.viewChanged(); }
+  viewChanged() {
+    this.dirty = true;
+    const v = this.lastView;
+    if (v && v.span === this.span && v.offset === this.offset) return;
+    this.lastView = { span: this.span, defaultSpan: this.defaultSpan, offset: this.offset };
+    this.h.onView?.({ ...this.lastView });
+  }
+
+  // ------------------------------------------------------------ vertical scroll
+  scrollTo(y) {
+    y = Math.round(Math.max(0, Math.min(this.maxScroll, y)));
+    if (y === this.scrollY) return false;
+    this.scrollY = y;
+    this.dirty = true;
+    return true;
+  }
+  scrollPage(dir) { return this.scrollTo(this.scrollY + dir * Math.max(this.trackH, this.hgt - this.tracksY - this.trackH)); }
+  // The scrollbar thumb, or null when every layer fits.
+  scrollThumb() {
+    const max = this.maxScroll;
+    if (!max) return null;
+    const track = this.hgt - this.tracksY;
+    const h = Math.min(track, Math.max(32, track * track / (track + max)));
+    return { x: this.w - SCROLLBAR_W + 2, y: this.tracksY + (track - h) * (this.scrollY / max), w: 6, h, perPx: max / Math.max(1, track - h) };
+  }
+  // Every frame: a card, a marquee or something from the sidebar held near the
+  // top or bottom edge scrolls the layers.
+  autoScroll() {
+    const d = this.drag;
+    const p = this.dropPos || (d && ((d.mode === 'move' && d.moved) || d.mode === 'marquee') ? d.last : null);
+    if (!p || !this.maxScroll) return;
+    const dir = p.y < this.tracksY + SCROLL_EDGE_PX ? -1 : p.y > this.hgt - SCROLL_EDGE_PX ? 1 : 0;
+    if (!dir || !this.scrollTo(this.scrollY + dir * SCROLL_STEP_PX)) return;
+    if (this.dropPos) this.updateDropHint(p); else this.dragTo(p);
+  }
 
   // ------------------------------------------------------------ snapping
   snapTime(t, exclude = new Set()) {
@@ -375,6 +578,7 @@ export class Timeline {
 
   // ------------------------------------------------------------ hit testing
   hitTest(x, y) {
+    if (this.maxScroll && y >= this.tracksY && x >= this.w - SCROLLBAR_W - 2) return { kind: 'scrollbar' };
     if (x < this.trackX) {
       const li = this.layerAtY(y);
       if (!this.static && li >= 0 && y >= this.tracksY && x >= this.trackX - TOGGLE_W - 12) return { kind: 'layerToggle', li };
@@ -390,8 +594,8 @@ export class Timeline {
       const occ = occs[i];
       const r = this.occRect(occ);
       if (!r) continue;
-      const bx = r.x + r.w - 2, by = r.y + 2;
-      if (r.w > 26 && Math.hypot(x - bx, y - by) <= BADGE_R + 2) return { kind: 'badge', clip: occ.clip, occ, li, time };
+      const b = this.badgeCentre(r);
+      if (Math.hypot(x - b.x, y - b.y) <= BADGE_R && this.badgeVisible(occ, r)) return { kind: 'badge', clip: occ.clip, occ, li, time };
       if (x >= r.x - 2 && x <= r.x + r.w + 2 && y >= r.y && y <= r.y + r.h) {
         if (r.w > 3 * EDGE_PX) {
           if (x - r.x <= EDGE_PX) return { kind: 'edgeL', clip: occ.clip, occ, li, time };
@@ -409,7 +613,9 @@ export class Timeline {
     const pos = (e) => { const r = c.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
 
     c.addEventListener('pointerdown', (e) => {
+      if (this.drag) return;   // a second finger or pen while one is dragging
       this.dirty = true;
+      this.pointer = e.pointerId;
       if (e.button === 1) e.preventDefault();
       const p = pos(e);
       const hit = this.hitTest(p.x, p.y);
@@ -417,6 +623,14 @@ export class Timeline {
       this.lastSnap = this.snapshot();
       const panStart = () => { this.drag = { mode: 'pan', x0: p.x, offset0: this.offset }; };
       if (hit.kind === 'layerToggle') { if (e.button === 0) this.toggleLayerHide(hit.li); return; }
+      if (hit.kind === 'scrollbar') {
+        const th = this.scrollThumb();
+        if (e.button !== 0 || !th) return;
+        if (p.y < th.y) this.scrollPage(-1);
+        else if (p.y > th.y + th.h) this.scrollPage(1);
+        else this.drag = { mode: 'vscroll', y0: p.y, scroll0: this.scrollY, perPx: th.perPx };
+        return;
+      }
 
       if (e.button === 1 || this.tool === 'hand' || hit.kind === 'ruler') { panStart(); return; }
       if (e.button === 2) {
@@ -444,87 +658,48 @@ export class Timeline {
           if (e.altKey) this.selection = new Set([hit.clip.id]); else this.selectGroup(hit.clip);
         }
         this.h.onSelect?.(this.selected());
-        const ids = hit.kind === 'clip' ? [...this.selection] : [hit.clip.id];
+        if (hit.kind === 'clip' && !this.selection.has(hit.clip.id)) return;   // shift-click took it out
+        const ids = hit.kind === 'clip' ? this.selected().map((k) => k.id) : [hit.clip.id];
         const orig = new Map(ids.map((id) => { const k = this.clipById(id); return [id, { start: k.start, duration: k.duration, layerId: k.layerId, offset: k.offset || 0 }]; }));
-        this.drag = { mode: hit.kind === 'clip' ? 'move' : (hit.kind === 'edgeL' ? 'trimL' : 'trimR'), x0: p.x, y0: p.y, t0: hit.time, li0: hit.li, ids, orig, moved: false, occ: hit.occ, grabbed: hit.clip.id };
+        this.drag = { mode: hit.kind === 'clip' ? 'move' : (hit.kind === 'edgeL' ? 'trimL' : 'trimR'), x0: p.x, y0: p.y, t0: hit.time, li0: hit.li, ids, orig, moved: false, occShift: hit.occ ? hit.occ.start - hit.clip.start : 0, grabbed: hit.clip.id };
         return;
       }
       if (hit.kind === 'empty' || hit.kind === 'header') {
+        const selBefore = new Set(this.selection);
         if (!e.shiftKey) { this.selection.clear(); this.h.onSelect?.([]); }
-        if (hit.kind === 'empty') this.drag = { mode: 'marquee', x0: p.x, y0: p.y, x1: p.x, y1: p.y, base: new Set(this.selection) };
+        // its y is kept in scrolled coordinates, so the corner stays on its layer
+        const y = p.y + this.scrollY;
+        if (hit.kind === 'empty') this.drag = { mode: 'marquee', x0: p.x, y0: y, x1: p.x, y1: y, base: new Set(this.selection), selBefore };
       }
     });
 
     c.addEventListener('pointermove', (e) => {
-      this.dirty = true;
       const p = pos(e);
-      const d = this.drag;
-      if (!d) { this.hover = this.hitTest(p.x, p.y); this.hoverPos = p; this.updateCursor(); return; }
-      if (d.mode === 'pan') { this.offset = d.offset0 - (p.x - d.x0) / this.pxPerMs; return; }
-      if (d.mode === 'marquee') {
-        d.x1 = p.x; d.y1 = p.y;
-        const x1 = Math.min(d.x0, d.x1), x2 = Math.max(d.x0, d.x1), y1 = Math.min(d.y0, d.y1), y2 = Math.max(d.y0, d.y1);
-        const sel = new Set(d.base);
-        for (const occ of this.occCache || []) {
-          const r = this.occRect(occ);
-          if (r && r.x < x2 && r.x + r.w > x1 && r.y < y2 && r.y + r.h > y1) sel.add(occ.clip.id);
-        }
-        this.selection = sel;
-        return;
-      }
-      const dt = (p.x - d.x0) / this.pxPerMs;
-      if (!d.moved && Math.abs(p.x - d.x0) < 3 && Math.abs(p.y - d.y0) < 3) return;
-      d.moved = true;
-      const exclude = new Set(d.ids);
-      // the grabbed occurrence's absolute start/end are what snap
-      const occShift = d.occ ? d.occ.start - d.orig.get(d.grabbed).start : 0;
-      if (d.mode === 'move') {
-        const lead = d.orig.get(d.grabbed);
-        let delta = dt;
-        const a = lead.start + occShift + delta, b = a + lead.duration;
-        const s1 = this.snapTime(a, exclude), s2 = this.snapTime(b, exclude);
-        const d1 = Math.abs(s1 - a), d2 = Math.abs(s2 - b);
-        if (d1 > 0 && (d2 === 0 || d1 <= d2)) delta += s1 - a; else if (d2 > 0) delta += s2 - b;
-        const li = this.layerAtY(p.y);
-        const dli = li < 0 ? 0 : li - d.li0;
-        const lis = [...d.orig.values()].map((o) => this.layerIndex(o.layerId));
-        const minLi = Math.min(...lis), maxLi = Math.max(...lis);
-        const clampedDli = Math.max(-minLi, Math.min(this.layers.length - 1 - maxLi, dli));
-        for (const id of d.ids) {
-          const clip = this.clipById(id);
-          const o = d.orig.get(id);
-          clip.start = Math.round(o.start + delta);
-          clip.layerId = this.layers[this.layerIndex(o.layerId) + clampedDli].id;
-        }
-      } else if (d.mode === 'trimL') {
-        const clip = this.clipById(d.grabbed);
-        const o = d.orig.get(d.grabbed);
-        let ns = this.snapTime(o.start + occShift + dt, exclude) - occShift;
-        ns = Math.min(ns, o.start + o.duration - SEC);
-        clip.start = Math.round(ns);
-        clip.duration = Math.round(o.start + o.duration - ns);
-        clip.offset = Math.max(0, o.offset + (ns - o.start));
-      } else if (d.mode === 'trimR') {
-        const clip = this.clipById(d.grabbed);
-        const o = d.orig.get(d.grabbed);
-        let ne = this.snapTime(o.start + occShift + o.duration + dt, exclude) - occShift;
-        ne = Math.max(ne, o.start + SEC);
-        clip.duration = Math.round(ne - o.start);
-      }
+      if (this.drag) { if (e.pointerId === this.pointer) this.dragTo(p); return; }
+      this.dirty = true;
+      this.hoverPos = p;
+      this.updateHover();
+    });
+    c.addEventListener('pointerleave', () => {
+      if (this.drag) return;
+      this.dirty = true;
+      this.hoverPos = null;
+      this.updateHover();
     });
 
-    const endDrag = () => {
+    const endDrag = (e) => {
+      if (e.pointerId !== this.pointer) return;
       this.dirty = true;
       const d = this.drag;
       this.drag = null;
       if (!d) return;
-      if (d.mode === 'marquee') { this.h.onSelect?.(this.selected()); return; }
-      if (d.mode === 'pan') return;
+      if (d.mode === 'marquee') { this.refreshSelection(); return; }
+      if (!d.orig) return;   // panning, scrollbar
       if (d.moved) this.finishPlaylistEdit(d);
       if (d.moved) this.commit(this.lastSnap);
     };
     c.addEventListener('pointerup', endDrag);
-    c.addEventListener('pointercancel', endDrag);
+    c.addEventListener('pointercancel', (e) => { if (e.pointerId === this.pointer) this.cancelDrag(); });
     c.addEventListener('lostpointercapture', endDrag);
 
     c.addEventListener('dblclick', (e) => {
@@ -536,6 +711,7 @@ export class Timeline {
 
     c.addEventListener('contextmenu', (e) => {
       e.preventDefault();
+      if (this.drag) return;
       const p = pos(e);
       const hit = this.hitTest(p.x, p.y);
       if (hit.clip) this.h.onContext?.(hit.clip, e);
@@ -543,11 +719,25 @@ export class Timeline {
 
     c.addEventListener('wheel', (e) => {
       e.preventDefault();
-      this.dirty = true;
       const p = pos(e);
-      if (e.ctrlKey || e.metaKey) this.setSpan(this.span * Math.exp(e.deltaY * 0.0015), p.x);
-      else this.offset += (e.shiftKey ? e.deltaY : (e.deltaX || e.deltaY)) / this.pxPerMs * 1.2;
+      // some browsers and mice report lines or pages instead of pixels
+      const px = (v, page) => v * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? page : 1);
+      if (e.ctrlKey || e.metaKey) { this.setSpan(this.span * Math.exp(px(e.deltaY, 400) * 0.0015), Math.max(this.trackX, p.x)); return; }
+      const offTracks = p.x < this.trackX || this.hitTest(p.x, p.y).kind === 'scrollbar';
+      if (this.maxScroll && (e.altKey || offTracks)) { this.scrollTo(this.scrollY + px(e.deltaY || e.deltaX, this.hgt - this.tracksY)); return; }
+      this.offset += px(e.shiftKey ? e.deltaY || e.deltaX : e.deltaX || e.deltaY, this.trackW) / this.pxPerMs * 1.2;
+      this.viewChanged();
     }, { passive: false });
+
+    // PageUp / PageDown scroll the layers, unless the key is meant for something
+    // else that scrolls (a field, the sidebar, a dialog).
+    window.addEventListener('keydown', (e) => {
+      if ((e.key !== 'PageUp' && e.key !== 'PageDown') || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (!c.isConnected || c.offsetParent === null || !this.maxScroll) return;
+      if (e.target.closest?.('input, select, textarea, [contenteditable], .sidebar') || document.querySelector('.modal-backdrop, dialog[open]')) return;
+      e.preventDefault();
+      this.scrollPage(e.key === 'PageUp' ? -1 : 1);
+    });
 
     // drag & drop from the sidebar
     c.addEventListener('dragover', (e) => {
@@ -555,17 +745,15 @@ export class Timeline {
       if (![...e.dataTransfer.types].includes('application/x-timeline')) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
-      const p = pos(e);
-      const li = this.layerAtY(p.y);
-      if (li < 0) { this.dropHint = null; return; }
-      this.dropHint = { li, time: this.snapTime(this.xToTime(p.x)) };
+      this.dropPos = pos(e);
+      this.updateDropHint(this.dropPos);
     });
-    c.addEventListener('dragleave', () => { this.dropHint = null; this.dirty = true; });
+    c.addEventListener('dragleave', () => { this.dropHint = this.dropPos = null; this.dirty = true; });
     c.addEventListener('drop', (e) => {
       e.preventDefault();
       this.dirty = true;
       const raw = e.dataTransfer.getData('application/x-timeline');
-      this.dropHint = null;
+      this.dropHint = this.dropPos = null;
       if (!raw) return;
       const p = pos(e);
       const li = this.layerAtY(p.y);
@@ -574,6 +762,69 @@ export class Timeline {
       try { payload = JSON.parse(raw); } catch { return; }
       this.h.onDrop?.(payload, li, this.snapTime(this.xToTime(p.x)), e);
     });
+  }
+
+  updateDropHint(p) {
+    const li = this.layerAtY(p.y);
+    this.dropHint = li < 0 ? null : { li, time: this.snapTime(this.xToTime(p.x)) };
+  }
+
+  // The pointer is at `p` while something is being dragged.
+  dragTo(p) {
+    const d = this.drag;
+    this.dirty = true;
+    d.last = this.hoverPos = p;
+    if (d.mode === 'pan') { this.offset = d.offset0 - (p.x - d.x0) / this.pxPerMs; this.viewChanged(); return; }
+    if (d.mode === 'vscroll') { this.scrollTo(d.scroll0 + (p.y - d.y0) * d.perPx); return; }
+    if (d.mode === 'marquee') {
+      d.x1 = p.x; d.y1 = p.y + this.scrollY;
+      const x1 = Math.min(d.x0, d.x1), x2 = Math.max(d.x0, d.x1);
+      const y1 = Math.min(d.y0, d.y1) - this.scrollY, y2 = Math.max(d.y0, d.y1) - this.scrollY;
+      const sel = new Set(d.base);
+      for (const occ of this.occCache || this.visibleOccurrences()) {
+        const r = this.occRect(occ);
+        if (r && r.x < x2 && r.x + r.w > x1 && r.y < y2 && r.y + r.h > y1) sel.add(occ.clip.id);
+      }
+      this.selection = sel;
+      return;
+    }
+    const dt = (p.x - d.x0) / this.pxPerMs;
+    if (!d.moved && Math.abs(p.x - d.x0) < 3 && Math.abs(p.y - d.y0) < 3) return;
+    const clip = this.clipById(d.grabbed);
+    if (!clip) { this.cancelDrag(); return; }
+    d.moved = true;
+    const exclude = new Set(d.ids);
+    const o = d.orig.get(d.grabbed);
+    // the grabbed occurrence's absolute start/end are what snap
+    if (d.mode === 'move') {
+      let delta = dt;
+      const a = o.start + d.occShift + delta, b = a + o.duration;
+      const s1 = this.snapTime(a, exclude), s2 = this.snapTime(b, exclude);
+      const d1 = Math.abs(s1 - a), d2 = Math.abs(s2 - b);
+      if (d1 > 0 && (d2 === 0 || d1 <= d2)) delta += s1 - a; else if (d2 > 0) delta += s2 - b;
+      // while the layers scroll, a pointer past the edge means the layer at the edge
+      const li = this.layerAtY(this.maxScroll ? Math.max(this.tracksY, Math.min(Math.min(this.hgt, this.tracksBottom) - 1, p.y)) : p.y);
+      const dli = li < 0 ? 0 : li - d.li0;
+      // a selected card whose layer is gone keeps it
+      const lis = [...d.orig.values()].map((k) => this.layerIndex(k.layerId)).filter((i) => i >= 0);
+      const clampedDli = Math.max(-Math.min(...lis), Math.min(this.layers.length - 1 - Math.max(...lis), dli));
+      for (const id of d.ids) {
+        const c = this.clipById(id);
+        const k = d.orig.get(id);
+        if (!c) continue;
+        c.start = Math.round(k.start + delta);
+        const from = this.layerIndex(k.layerId);
+        if (from >= 0) c.layerId = this.layers[from + clampedDli].id;
+      }
+    } else if (d.mode === 'trimL') {
+      const ns = this.snapTime(o.start + d.occShift + dt, exclude) - d.occShift;
+      clip.start = Math.round(Math.min(ns, o.start + o.duration - SEC));
+      clip.duration = Math.round(o.start + o.duration - clip.start);
+      clip.offset = canSeek(clip) ? Math.max(0, Math.round(o.offset + (clip.start - o.start))) : 0;
+    } else if (d.mode === 'trimR') {
+      const ne = this.snapTime(o.start + d.occShift + o.duration + dt, exclude) - d.occShift;
+      clip.duration = Math.round(Math.max(ne, o.start + SEC) - o.start);
+    }
   }
 
   // Per-layer switch: hide the source while nothing is scheduled (default) or
@@ -586,11 +837,22 @@ export class Timeline {
     this.h.onChange?.(this.schedule());
   }
 
+  // What is under the pointer. Asked again on every redraw, because the content
+  // slides, scrolls and changes under a pointer that stays still.
+  updateHover() {
+    const p = this.hoverPos;
+    this.hover = p ? this.hitTest(p.x, p.y) : null;
+    // hovering a narrow card brings out its badge, and that may be what is hit
+    if (this.hover?.occ) this.hover = this.hitTest(p.x, p.y);
+    this.updateCursor();
+  }
+
   updateCursor() {
     const h = this.hover;
     let cur = 'default';
     const L = h?.kind === 'layerToggle' ? this.layers[h.li] : null;
-    this.canvas.title = L ? `Auto-hide ${L.autoHide === false ? 'off' : 'on'}: ${L.autoHide === false ? 'the source is left as it is when nothing is scheduled' : 'the source is hidden while nothing is scheduled on this layer'}. Click to switch.` : '';
+    const title = L ? `Auto-hide ${L.autoHide === false ? 'off' : 'on'}: ${L.autoHide === false ? 'the source is left as it is when nothing is scheduled' : 'the source is hidden while nothing is scheduled on this layer'}. Click to switch.` : '';
+    if (this.canvas.title !== title) this.canvas.title = title;
     if (h?.kind === 'layerToggle') cur = 'pointer';
     else if (this.tool === 'hand') cur = 'grab';
     else if (this.tool === 'razor') cur = h?.clip ? 'crosshair' : 'default';
@@ -598,7 +860,7 @@ export class Timeline {
     else if (h?.kind === 'badge') cur = 'pointer';
     else if (h?.kind === 'clip') cur = 'move';
     else if (h?.kind === 'ruler') cur = 'grab';
-    this.canvas.style.cursor = cur;
+    if (this.canvas.style.cursor !== cur) this.canvas.style.cursor = cur;
   }
 
   // ------------------------------------------------------------ drawing
@@ -631,27 +893,27 @@ export class Timeline {
     ctx.fillStyle = '#121417';
     ctx.fillRect(0, 0, w, hgt);
 
+    this.scrollY = Math.max(0, Math.min(this.maxScroll, this.scrollY));
     const now = this.now();
     const nowX = this.timeToX(now);
-    const tX = this.trackX, tW = this.trackW, tY = this.tracksY, tH = this.trackH, tB = this.tracksBottom;
+    // tY: where the layers' area starts; tT: the first layer, scrolled
+    const tX = this.trackX, tW = this.trackW, tY = this.tracksY, tT = this.tracksTop, tH = this.trackH, tB = this.tracksBottom;
     const vs = this.viewStart, ve = this.viewEnd;
+    this.runCache = new Map();
     this.occCache = this.visibleOccurrences();
+    if (!this.drag) this.updateHover();
 
+    ctx.save();
+    ctx.beginPath(); ctx.rect(tX, tY, tW, hgt - tY); ctx.clip();
     for (let i = 0; i < this.layers.length; i++) {
       ctx.fillStyle = i % 2 ? '#171a1f' : '#1b1f25';
-      ctx.fillRect(tX, tY + i * tH, tW, tH);
-    }
-    if (!this.layers.length) {
-      ctx.fillStyle = '#6b717c';
-      ctx.font = '14px system-ui';
-      ctx.textAlign = 'center';
-      ctx.fillText('No layers yet — press ⟳ Sync to pull the sources of your OBS scene.', tX + tW / 2, tY + 60);
-      ctx.textAlign = 'left';
+      ctx.fillRect(tX, tT + i * tH, tW, tH);
     }
     if (!this.static && nowX > tX) {
       ctx.fillStyle = 'rgba(0,0,0,0.28)';
       ctx.fillRect(tX, tY, Math.min(nowX, tX + tW) - tX, Math.max(0, tB - tY));
     }
+    ctx.restore();
 
     // ruler
     ctx.fillStyle = '#1e2228';
@@ -666,39 +928,43 @@ export class Timeline {
     ctx.beginPath(); ctx.rect(tX, 0, tW, hgt); ctx.clip();
     ctx.strokeStyle = '#3a4049';
     ctx.beginPath();
-    const dayStart = startOfLocalDay(vs);
-    for (let t = dayStart + Math.floor((vs - dayStart) / minor) * minor; t <= ve; t += minor) {
+    for (const t of this.ticks(minor, vs, ve)) {
       const x = Math.round(this.timeToX(t)) + .5;
       ctx.moveTo(x, tY - 6); ctx.lineTo(x, tY);
     }
     ctx.stroke();
     ctx.font = '11px "Cascadia Mono", Consolas, monospace';
     ctx.textAlign = 'center';
-    for (let t = dayStart + Math.floor((vs - dayStart) / major) * major; t <= ve; t += major) {
+    for (const t of this.ticks(major, vs, ve)) {
       const x = Math.round(this.timeToX(t)) + .5;
-      const isMidnight = (t - startOfLocalDay(t)) === 0;
+      const isMidnight = t === (this.static ? this.origin : startOfLocalDay(t));
       ctx.strokeStyle = isMidnight ? '#5a6472' : '#3a4049';
       ctx.beginPath(); ctx.moveTo(x, tY - 14); ctx.lineTo(x, tY); ctx.stroke();
       ctx.strokeStyle = isMidnight ? 'rgba(120,135,160,.45)' : 'rgba(60,66,75,.5)';
       ctx.beginPath(); ctx.moveTo(x, tY); ctx.lineTo(x, tB); ctx.stroke();
       ctx.fillStyle = isMidnight ? '#e8eaed' : '#a4a9b3';
-      const label = this.static ? fmtTime(t, major < MIN) : (isMidnight && major >= HOUR ? fmtDay(t) : fmtTime(t, major < MIN));
+      const label = !this.static && isMidnight && major >= HOUR ? fmtDay(t) : this.clock(t, major < MIN);
       ctx.fillText(label, x, tY - 18);
     }
 
+    // everything on the layers stays below the ruler when scrolled
+    ctx.beginPath(); ctx.rect(tX, tY, tW, hgt - tY); ctx.clip();
+    this.drawEmptyState(ctx);
+    const rings = [];
     for (const occ of this.occCache) {
       const r = this.occRect(occ);
-      if (r) this.drawOcc(ctx, occ, r, now);
+      if (!r || r.y + r.h < tY || r.y > hgt) continue;
+      this.drawOcc(ctx, occ, r, now);
+      if (this.selection.has(occ.clip.id)) rings.push(r);
     }
-
-    // tooltip for cards too narrow to show their label
-    if (!this.drag && this.hover?.occ && this.hoverPos) {
-      const r = this.occRect(this.hover.occ);
-      if (r && r.w < TOOLTIP_BELOW_PX) this.drawTooltip(ctx, this.hover.occ, r);
-    }
+    // around the card, after all of them, so a neighbour never covers it
+    ctx.strokeStyle = '#ffd166';
+    ctx.lineWidth = 2;
+    for (const r of rings) { ctx.beginPath(); ctx.roundRect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, PAD_R + 1); ctx.stroke(); }
+    ctx.lineWidth = 1;
 
     if (this.dropHint) {
-      const y = tY + this.dropHint.li * tH + 7;
+      const y = tT + this.dropHint.li * tH + 7;
       const x = this.timeToX(this.dropHint.time);
       ctx.fillStyle = 'rgba(79,140,255,.25)';
       ctx.fillRect(x, y, 4, tH - 14);
@@ -709,7 +975,7 @@ export class Timeline {
       const d = this.drag;
       ctx.fillStyle = 'rgba(79,140,255,.15)';
       ctx.strokeStyle = '#4f8cff';
-      const x = Math.min(d.x0, d.x1), y = Math.min(d.y0, d.y1);
+      const x = Math.min(d.x0, d.x1), y = Math.min(d.y0, d.y1) - this.scrollY;
       ctx.fillRect(x, y, Math.abs(d.x1 - d.x0), Math.abs(d.y1 - d.y0));
       ctx.strokeRect(x + .5, y + .5, Math.abs(d.x1 - d.x0), Math.abs(d.y1 - d.y0));
     }
@@ -730,6 +996,9 @@ export class Timeline {
       ctx.textAlign = 'left';
       ctx.fillText('Now', x + 10, 15);
     }
+    // tooltip for a card that does not show all of its text
+    if (!this.drag && this.hover?.occ?.cut) this.drawTooltip(ctx, this.hover.occ, this.occRect(this.hover.occ));
+
     ctx.fillStyle = '#a4a9b3';
     ctx.font = '13px system-ui';
     ctx.textAlign = 'left'; ctx.fillText(this.static ? 'Template start' : 'Past', tX + 4, 15);
@@ -741,9 +1010,12 @@ export class Timeline {
     ctx.fillRect(0, 0, tX, hgt);
     ctx.strokeStyle = '#2e333b';
     ctx.beginPath(); ctx.moveTo(tX - .5, 0); ctx.lineTo(tX - .5, hgt); ctx.stroke();
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, tY, tX, hgt - tY); ctx.clip();
     for (let i = 0; i < this.layers.length; i++) {
       const L = this.layers[i];
-      const y = tY + i * tH;
+      const y = tT + i * tH;
+      if (y + tH < tY || y > hgt) continue;
       ctx.beginPath(); ctx.moveTo(0, y + tH - .5); ctx.lineTo(tX, y + tH - .5); ctx.stroke();
       ctx.fillStyle = this.playing[L.id] ? '#3ccb7f' : '#3a4049';
       ctx.beginPath(); ctx.arc(14, y + tH / 2, 4, 0, Math.PI * 2); ctx.fill();
@@ -751,51 +1023,96 @@ export class Timeline {
       ctx.font = '600 13px system-ui';
       const textW = this.static ? tX - 36 : tX - 36 - TOGGLE_W - 8;
       this.fitText(ctx, L.sourceName, 26, y + tH / 2 - 3, textW);
-      ctx.fillStyle = '#6b717c';
+      ctx.fillStyle = '#8b929e';
       ctx.font = '11px system-ui';
       this.fitText(ctx, (L.inputKind || (L.isGroup ? 'group' : 'source')).replace(/_source.*$/, '').replace(/_/g, ' '), 26, y + tH / 2 + 13, textW);
       if (!this.static) this.drawHideToggle(ctx, L, tX - TOGGLE_W - 8, y + tH / 2);
     }
-    ctx.fillStyle = '#6b717c';
+    if (this.layers.length) { ctx.beginPath(); ctx.moveTo(0, tB + .5); ctx.lineTo(tX, tB + .5); ctx.stroke(); }
+    ctx.restore();
+    ctx.fillStyle = '#8b929e';
     ctx.font = '11px system-ui';
     ctx.fillText(`${this.layers.length} layer${this.layers.length === 1 ? '' : 's'}`, 10, tY - 10);
-    if (this.layers.length) { ctx.beginPath(); ctx.moveTo(0, tB + .5); ctx.lineTo(tX, tB + .5); ctx.stroke(); }
+    if (!this.static && this.layers.length) { ctx.textAlign = 'right'; ctx.fillText('Auto-hide', tX - 8, tY - 10); ctx.textAlign = 'left'; }
+
+    const thumb = this.scrollThumb();
+    if (thumb) {
+      ctx.fillStyle = this.hover?.kind === 'scrollbar' || this.drag?.mode === 'vscroll' ? '#6f7886' : '#4a515c';
+      ctx.beginPath(); ctx.roundRect(thumb.x, thumb.y, thumb.w, thumb.h, 3); ctx.fill();
+    }
   }
 
-  // Small switch in the layer header: on (green) = hide the source while
+  // Template times count from the template start, whatever the clocks do today.
+  ticks(step, from, to) {
+    if (!this.static) return dayTicks(step, from, to);
+    const out = [];
+    for (let t = this.origin + Math.floor((from - this.origin) / step) * step; t <= to; t += step) out.push(t);
+    return out;
+  }
+  clock(t, withSeconds) {
+    if (!this.static) return fmtTime(t, withSeconds);
+    const s = Math.floor((((t - this.origin) % DAY) + DAY) % DAY / SEC);
+    return `${pad2(Math.floor(s / 3600))}:${pad2(Math.floor(s / 60) % 60)}${withSeconds ? ':' + pad2(s % 60) : ''}`;
+  }
+
+  // What to do next when there is nothing to see yet.
+  drawEmptyState(ctx) {
+    const cx = this.trackX + this.trackW / 2;
+    const note = (y, title, sub) => {
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      if (title) { ctx.fillStyle = '#e8eaed'; ctx.font = '14px system-ui'; ctx.fillText(title, cx, y - 10); }
+      ctx.fillStyle = '#8b929e'; ctx.font = '12px system-ui'; ctx.fillText(sub, cx, title ? y + 11 : y);
+      ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    };
+    if (!this.layers.length) { note(this.tracksY + 60, 'No layers yet', 'Press Sync to load the sources of your OBS scene.'); return; }
+    if (!this.clips.length && !this.dropHint) {
+      const y = (this.tracksY + Math.min(this.hgt, this.tracksBottom)) / 2;
+      if (this.static) note(y, 'Empty template', 'Drag media onto the layers. Times count from the template start.');
+      else note(y, 'Nothing scheduled', 'Drag media onto a layer, or double-click a layer to show its source.');
+    }
+    if (!this.static && this.hgt - this.tracksBottom >= 56) note(this.tracksBottom + 38, '', 'Layers come from the OBS scene. Add a source in OBS, then press Sync.');
+  }
+
+  // Small switch in the layer header: on (blue) = hide the source while
   // nothing is scheduled, off (grey) = leave it alone.
   drawHideToggle(ctx, L, x, cy) {
     const on = L.autoHide !== false;
     const hot = this.hover?.kind === 'layerToggle' && this.layers[this.hover.li] === L;
-    ctx.save();
-    ctx.fillStyle = on ? (hot ? '#4fd990' : '#3ccb7f') : (hot ? '#5a616c' : '#454b55');
+    ctx.fillStyle = on ? (hot ? '#7092d4' : '#5b7fc4') : (hot ? '#5a616c' : '#454b55');
     ctx.beginPath(); ctx.roundRect(x, cy - 7, TOGGLE_W, 14, 7); ctx.fill();
     ctx.fillStyle = '#ffffff';
     ctx.beginPath(); ctx.arc(on ? x + TOGGLE_W - 7 : x + 7, cy, 5, 0, Math.PI * 2); ctx.fill();
-    // eye glyph: open when hiding is on (we manage visibility), struck when off
-    ctx.strokeStyle = on ? '#1a1d22' : '#c6cad2';
-    ctx.lineWidth = 1.2;
-    const ex = on ? x + 9 : x + TOGGLE_W - 9;
-    ctx.beginPath(); ctx.ellipse(ex, cy, 4, 2.6, 0, 0, Math.PI * 2); ctx.stroke();
-    ctx.beginPath(); ctx.arc(ex, cy, 1.1, 0, Math.PI * 2); ctx.stroke();
-    if (!on) { ctx.beginPath(); ctx.moveTo(ex - 5, cy + 4); ctx.lineTo(ex + 5, cy - 4); ctx.stroke(); }
-    ctx.restore();
+  }
+
+  // The name as it is written on the card (the type is shown by its glyph).
+  cardName(clip) {
+    if (clip.kind === 'text') return (clip.text?.text || '').replace(/\s+/g, ' ').trim() || clip.name || 'Text';
+    if (clip.kind === 'countdown') return `${clip.countdown?.from || ''}${clip.name && clip.name !== 'Countdown' ? ' · ' + clip.name : ''}`;
+    if (clip.kind === 'show') return clip.name || 'Show';
+    if (clip.kind === 'mpv') return clip.name || clip.mpv?.title || clip.mpv?.url || 'MPV';
+    if (clip.kind === 'video') return clip.name || 'Video';
+    return clip.name || clip.media?.name || clip.browser?.url || '';
+  }
+  // ↻ repeats, ⇥ starts part-way in, ♫ place in an MPV playlist
+  cardMarks(clip) {
+    return `${isRepeating(clip) ? '↻ ' : ''}${seekOf(clip) ? '⇥ ' : ''}${clip.kind === 'mpv' && clip.playlistId ? this.playlistMark(clip) : ''}`;
   }
 
   drawTooltip(ctx, occ, r) {
     const clip = occ.clip;
-    const name = clip.kind === 'text' ? (clip.text?.text || 'Text') : clip.kind === 'countdown' ? `Countdown from ${clip.countdown?.from || ''}` : (clip.name || clip.media?.name || clip.browser?.url || clip.mpv?.url || 'Show');
+    const name = `${this.cardMarks(clip)}${clip.kind === 'countdown' ? 'Countdown from ' : ''}${this.cardName(clip)}`;
+    const seek = seekOf(clip);
     const extra = this.h.describe?.(occ) || '';
-    const lines = [`${name}${extra ? ' · ' + extra : ''}`, `${fmtTime(occ.start, true)} – ${fmtTime(occ.end, true)} · ${fmtDur(clip.duration)}${clip.offset > 0 ? ` · seek ${fmtDur(clip.offset)}` : ''}`];
+    const lines = [`${name}${extra ? ' · ' + extra : ''}`, `${this.clock(occ.start, true)} – ${this.clock(occ.end, true)} · ${fmtDur(clip.duration)}${seek ? ` · seek ${fmtDur(seek)}` : ''}`];
     ctx.save();
     ctx.font = '600 12px system-ui';
     const w1 = ctx.measureText(lines[0]).width;
     ctx.font = '11px "Cascadia Mono", Consolas, monospace';
     const w2 = ctx.measureText(lines[1]).width;
-    const w = Math.min(Math.max(w1, w2) + 20, this.trackW - 10), h = 44;
+    const w = Math.min(Math.ceil(Math.max(w1, w2)) + 20, TOOLTIP_MAX_W, this.trackW - 10), h = 44;
     let x = Math.min(Math.max(this.trackX + 4, r.x + r.w / 2 - w / 2), this.trackX + this.trackW - w - 4);
     let y = r.y - h - 8;
-    if (y < this.tracksY) y = r.y + r.h + 8;
+    if (y < this.tracksY) y = Math.min(r.y + r.h + 8, this.hgt - h - 4);
     ctx.fillStyle = 'rgba(20, 23, 28, 0.96)';
     ctx.strokeStyle = '#4a515c';
     ctx.beginPath(); ctx.roundRect(x + .5, y + .5, w, h, 6); ctx.fill(); ctx.stroke();
@@ -809,103 +1126,144 @@ export class Timeline {
     ctx.restore();
   }
 
+  // Returns true when the text was cut.
   fitText(ctx, text, x, y, maxW) {
-    let t = String(text ?? '');
-    if (ctx.measureText(t).width <= maxW) { ctx.fillText(t, x, y); return; }
-    while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
-    ctx.fillText(t + '…', x, y);
+    const fit = fitString(ctx, text, maxW);
+    if (fit.text) ctx.fillText(fit.text, x, y);
+    return fit.cut;
   }
 
   drawOcc(ctx, occ, r, now) {
     const clip = occ.clip;
-    const col = COLORS[clipColorKey(clip)] || COLORS.other;
-    const selected = this.selection.has(clip.id);
+    const key = clipColorKey(clip);
+    const col = COLORS[key] || COLORS.other;
     const isPast = !this.static && occ.end <= now;
     const isLive = !this.static && occ.start <= now && now < occ.end;
-    ctx.save();
-    ctx.globalAlpha = isPast ? 0.45 : 1;
+    // the part of the card that shows; text is laid out inside it
+    const view = { x1: Math.max(r.x, this.trackX), x2: Math.min(r.x + r.w, this.trackX + this.trackW) };
     const rad = Math.min(PAD_R, r.w / 2, r.h / 2);
+    const textAlpha = isPast ? 0.85 : 1;
+    ctx.save();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.globalAlpha = isPast ? 0.45 : 1;
     ctx.beginPath();
     ctx.roundRect(r.x, r.y, r.w, r.h, rad);
     ctx.fillStyle = col.fill;
     ctx.fill();
-    if (isLive) { ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.stroke(); }
-    if (selected) { ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 2; ctx.stroke(); }
-    else if (!isLive) { ctx.strokeStyle = col.edge; ctx.lineWidth = 1; ctx.stroke(); }
+    occ.cut = false;   // set when some of its text does not show
+    if (clip.kind === 'video' && r.w > 12) this.drawSegments(ctx, occ, r, view, col, rad);
+    ctx.beginPath();
+    if (isLive) { ctx.roundRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, rad); ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; }
+    else { ctx.roundRect(r.x, r.y, r.w, r.h, rad); ctx.strokeStyle = col.edge; ctx.lineWidth = 1; }
+    ctx.stroke();
 
-    // video block: commercial stretches as hatched bands, part boundaries as ticks
-    const segs = clip.kind === 'video' && r.w > 12 ? this.h.segments?.(occ) : null;
-    if (segs?.length) {
-      ctx.save();
-      ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, r.h, rad); ctx.clip();
-      const span = occ.end - occ.start;
-      for (const s of segs) {
-        const x0 = r.x + (s.start / span) * r.w, x1 = r.x + (s.end / span) * r.w;
-        if (s.role === 'ad' || s.role === 'bumper') {
-          ctx.fillStyle = s.role === 'ad' ? 'rgba(255, 196, 0, 0.28)' : 'rgba(80, 230, 200, 0.45)';
-          ctx.fillRect(x0, r.y, Math.max(1, x1 - x0), r.h);
-        } else if (x1 - x0 > 2) {
-          ctx.fillStyle = 'rgba(255,255,255,0.18)';
-          ctx.fillRect(x0, r.y + r.h - 4, 1, 4);
-        }
-      }
-      // the video's (short) name across the top of each programme part; it
-      // is cut with "…" to the part's width, so zoom in to read it in full
-      if (r.h >= 38) {
-        ctx.font = '600 10px system-ui';
-        ctx.textBaseline = 'middle';
-        ctx.textAlign = 'left';
-        ctx.fillStyle = col.text;
-        ctx.globalAlpha *= 0.85;
-        for (const s of segs) {
-          if (s.role !== 'program') continue;
-          const x0 = Math.max(r.x + (s.start / span) * r.w, this.trackX), x1 = r.x + (s.end / span) * r.w;
-          const w = x1 - x0 - 8;
-          if (w < 14) continue;
-          ctx.save();
-          ctx.beginPath(); ctx.rect(x0, r.y, x1 - x0, r.h); ctx.clip();
-          this.fitText(ctx, cardTitle(clip, s), x0 + 4, r.y + 9, w);
-          ctx.restore();
-        }
-      }
-      ctx.restore();
+    ctx.globalAlpha = textAlpha;
+    const badge = this.badgeVisible(occ, r);
+    this.drawLabel(ctx, occ, r, view, key, col, badge);
+    if (badge) {
+      const b = this.badgeCentre(r);
+      ctx.fillStyle = this.hover?.kind === 'badge' && this.isHovered(occ) ? '#d13438' : 'rgba(18,20,23,.72)';
+      ctx.beginPath(); ctx.arc(b.x, b.y, BADGE_R, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#e8eaed';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(b.x - 3, b.y - 3); ctx.lineTo(b.x + 3, b.y + 3);
+      ctx.moveTo(b.x + 3, b.y - 3); ctx.lineTo(b.x - 3, b.y + 3);
+      ctx.stroke();
     }
+    ctx.restore();
+  }
 
-    const lx = Math.max(r.x, this.trackX) + 8;
+  // Video card: commercials (amber) and bumpers (teal) as bands, part
+  // boundaries as ticks, and each programme part's title. They keep clear of
+  // the card's own name and times: between them on a tall card, along the
+  // bottom edge on a low one.
+  drawSegments(ctx, occ, r, view, col, rad) {
+    const segs = this.h.segments?.(occ);
+    if (!segs?.length) return;
+    const tall = r.h >= 50;
+    const top = tall ? r.y + VIDEO_HEAD_H : r.y + r.h - 8;
+    const bottom = r.y + r.h - (r.h >= 66 ? VIDEO_FOOT_H : 0);
+    const span = occ.end - occ.start;
+    const alpha = ctx.globalAlpha;
     ctx.save();
-    ctx.beginPath(); ctx.rect(r.x + 4, r.y, Math.max(0, r.w - 8 - (r.w > 40 ? BADGE_R + 2 : 0)), r.h); ctx.clip();
+    ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, r.h, rad); ctx.clip();
+    ctx.font = '600 10px system-ui';
+    // commercials back to back are one band: drawn one by one, their
+    // see-through colour would add up where they are thinner than a pixel
+    let band = null;
+    const flush = () => {
+      if (!band) return;
+      ctx.fillStyle = band.role === 'ad' ? 'rgba(255, 196, 0, 0.55)' : 'rgba(80, 230, 200, 0.45)';
+      ctx.fillRect(band.x0, top, band.x1 - band.x0, bottom - top);
+      band = null;
+    };
+    for (const s of segs) {
+      const x0 = r.x + (s.start / span) * r.w, x1 = r.x + (s.end / span) * r.w;
+      if (x1 < view.x1 || x0 > view.x2) continue;
+      if (s.role === 'ad' || s.role === 'bumper') {
+        const end = Math.max(x0 + 1, x1);
+        if (band?.role === s.role && x0 <= band.x1 + 0.5) { band.x1 = Math.max(band.x1, end); continue; }
+        flush();
+        band = { role: s.role, x0, x1: end };
+        continue;
+      }
+      if (x1 - x0 > 2) { ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.fillRect(x0, bottom - 4, 1, 4); }
+      // the video's (short) name in each programme part; it is cut with "…"
+      // to the part's width, so zoom in to read it in full
+      const tx = Math.max(x0, view.x1), w = Math.min(x1, view.x2) - tx - 8;
+      if (!tall || s.role !== 'program' || w < 14) continue;
+      ctx.fillStyle = col.text;
+      ctx.globalAlpha = 0.85;
+      if (this.fitText(ctx, cardTitle(occ.clip, s), tx + 4, (top + bottom) / 2, w)) occ.cut = true;
+      ctx.globalAlpha = alpha;
+    }
+    flush();
+    ctx.restore();
+  }
+
+  // Glyph, name and times, as much as the visible width holds in readable form:
+  // nothing, the glyph, the name, name and time, then everything.
+  drawLabel(ctx, occ, r, view, key, col, badge) {
+    const clip = occ.clip;
+    const vw = view.x2 - view.x1;
+    const video = clip.kind === 'video';
+    const cy = !video ? r.y + r.h / 2 : r.h >= 50 ? r.y + VIDEO_HEAD_H / 2 : r.y + (r.h - 8) / 2;
+    const badgeBeside = badge && cy - 8 < r.y + BADGE_INSET + 2 * BADGE_R;
+    const right = badgeBeside ? Math.min(view.x2, r.x + r.w - BADGE_ROOM) : view.x2;
+    const icon = iconPath(key);
+    const drawIcon = (x) => {
+      ctx.save();
+      ctx.translate(x, cy - ICON_PX / 2);
+      ctx.scale(ICON_PX / 24, ICON_PX / 24);
+      ctx.strokeStyle = col.text; ctx.lineWidth = 2; ctx.lineCap = ctx.lineJoin = 'round';
+      ctx.stroke(icon);
+      ctx.restore();
+    };
+    const iconOnly = () => { if (icon && right - view.x1 >= ICON_PX + 4) drawIcon((view.x1 + right - ICON_PX) / 2); };
+    const named = vw >= 96, full = vw >= 160;
+    if (!full) occ.cut = true;
+    if (vw < 28) return;
+    if (vw < 56) { iconOnly(); return; }
+
+    const x = view.x1 + 8;
+    const textX = icon ? x + ICON_PX + 5 : x;
+    const textW = (badgeBeside && right < view.x2 ? right : view.x2 - 8) - textX;
+    const extra = full ? this.h.describe?.(occ) || '' : '';
     ctx.fillStyle = col.text;
     ctx.font = '600 12px system-ui';
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
-    const extra = this.h.describe?.(occ) || '';
-    const marks = `${isRepeating(clip) ? '↻ ' : ''}${clip.offset > 0 ? '⇥ ' : ''}`;
-    const label = clip.kind === 'text' ? `T  ${(clip.text?.text || '').replace(/\s+/g, ' ').trim() || clip.name || 'Text'}`
-      : clip.kind === 'countdown' ? `⏱ ${clip.countdown?.from || ''}${clip.name && clip.name !== 'Countdown' ? ' · ' + clip.name : ''}`
-      : clip.kind === 'show' ? `👁 ${clip.name || 'Show'}`
-        : clip.kind === 'mpv' ? `▶ ${clip.playlistId ? this.playlistMark(clip) : ''}${clip.name || clip.mpv?.title || clip.mpv?.url || 'MPV'}`
-        : clip.kind === 'video' ? `📺 ${clip.name || 'Video'}`
-          : (clip.name || clip.media?.name || clip.browser?.url || '');
-    ctx.fillText(`${marks}${label}${extra ? ' · ' + extra : ''}`, lx, r.y + r.h / 2);
-    if (r.h >= 40) {
-      ctx.font = '10px "Cascadia Mono", Consolas, monospace';
-      ctx.globalAlpha *= 0.8;
-      const seek = clip.offset > 0 ? ` · seek ${fmtDur(clip.offset)}` : '';
-      ctx.fillText(`${fmtTime(occ.start, true)} · ${fmtDur(clip.duration)}${seek}`, lx, r.y + r.h / 2 + 15);
-    }
-    ctx.restore();
+    const fit = fitString(ctx, `${named ? this.cardMarks(clip) : ''}${this.cardName(clip)}${extra ? ' · ' + extra : ''}`, textW);
+    if (!named && fit.cut && fit.chars < 4) { iconOnly(); return; }
+    if (icon) drawIcon(x);
+    ctx.fillText(fit.text, textX, cy);
+    if (fit.cut) occ.cut = true;
 
-    if (r.w > 26) {
-      const bx = r.x + r.w - 2, by = r.y + 2;
-      ctx.beginPath(); ctx.arc(bx, by, BADGE_R, 0, Math.PI * 2);
-      ctx.fillStyle = '#121417'; ctx.fill();
-      ctx.strokeStyle = this.hover?.kind === 'badge' && this.hover.clip?.id === clip.id ? '#e5484d' : '#8a93a1';
-      ctx.lineWidth = 1.2; ctx.stroke();
-      ctx.fillStyle = ctx.strokeStyle;
-      ctx.font = '600 11px system-ui';
-      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText('×', bx, by + .5);
-    }
-    ctx.restore();
+    if (!(video ? r.h >= 66 : r.h >= 40)) { occ.cut = true; return; }
+    if (!named) return;
+    ctx.font = '10px "Cascadia Mono", Consolas, monospace';
+    const seek = seekOf(clip);
+    const times = full ? `${this.clock(occ.start, true)} · ${fmtDur(clip.duration)}${seek ? ` · seek ${fmtDur(seek)}` : ''}` : this.clock(occ.start);
+    if (this.fitText(ctx, times, x, video ? r.y + r.h - VIDEO_FOOT_H / 2 : cy + 15, view.x2 - 8 - x)) occ.cut = true;
   }
 }

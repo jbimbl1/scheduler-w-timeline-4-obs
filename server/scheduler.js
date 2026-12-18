@@ -18,6 +18,8 @@ export const FINISH_GRACE_MS = 2000;
 // jitter) and the clip plays from its own seek point; above it the server
 // joined mid-clip (restart, schedule edit) and seeks forward to catch up.
 export const LATE_JOIN_MS = 3000;
+// A start (or stop) that failed, e.g. an empty folder, is tried again this often.
+export const RETRY_MS = 5000;
 
 // Pure: should the layer wait for the media it is playing to finish?
 // status = GetMediaInputStatus result (or null), waitedMs = time past the
@@ -76,7 +78,8 @@ export function resolveMedia(occ, allFiles, now = occ.start) {
   const media = clip.media;
   if (!media) return null;
   if (media.mode === 'sequence' || media.mode === 'random') {
-    return pickForOccurrence(instanceFiles(allFiles, media), media, occ.index, clip.id);
+    // the parts of a split card share a seed, so they play the same random file
+    return pickForOccurrence(instanceFiles(allFiles, media), media, occ.index, clip.seedId || clip.id);
   }
   return media;
 }
@@ -128,6 +131,57 @@ export function pruneSchedule(schedule, now) {
   return { ...schedule, clips: schedule.clips.filter((c) => !seriesEndedBefore(c, cutoff)) };
 }
 
+function layerFromSource(src, id, existing) {
+  return {
+    id,
+    sceneItemId: src.sceneItemId,
+    sourceName: src.sourceName,
+    inputKind: src.inputKind,
+    isGroup: src.isGroup,
+    color: existing?.color || null,
+    autoHide: existing?.autoHide ?? true,
+  };
+}
+
+// Pure: the layers for the sources of an OBS scene, with the clips still
+// attached to the source NAME they were on. A layer whose source is still
+// there keeps its id; a new one gets an id no kept or previous layer has
+// (scene item ids repeat between scenes). `removed` counts the clips dropped
+// because their source is gone.
+export function rebuildLayers(schedule, sources) {
+  const owners = new Map(); // layer id → the previous layer clips with that id are on
+  for (const l of schedule.layers) if (!owners.has(l.id)) owners.set(l.id, l);
+  const used = new Set(owners.keys());
+  const newId = (src) => {
+    const base = `layer_${src.sceneItemId}`;
+    let id = base;
+    for (let n = 2; used.has(id); n++) id = `${base}_${n}`;
+    used.add(id);
+    return id;
+  };
+
+  const left = new Set(schedule.layers);
+  const moved = new Map(); // previous layer → its new layer
+  const layers = sources.map((src) => {
+    // a source can be in the scene more than once: each one takes its own
+    // previous layer while there are any
+    const same = [...left].filter((l) => l.sourceName === src.sourceName);
+    const prev = same.find((l) => l.sceneItemId === src.sceneItemId) || same[0];
+    left.delete(prev);
+    const layer = layerFromSource(src, prev && owners.get(prev.id) === prev ? prev.id : newId(src), prev);
+    if (prev) moved.set(prev, layer);
+    return layer;
+  });
+
+  const clips = [];
+  for (const c of schedule.clips) {
+    const owner = owners.get(c.layerId);
+    const layer = owner && (moved.get(owner) || layers.find((l) => l.sourceName === owner.sourceName));
+    if (layer) clips.push(layer.id === c.layerId ? c : { ...c, layerId: layer.id });
+  }
+  return { layers, clips, removed: schedule.clips.length - clips.length };
+}
+
 export class Scheduler {
   constructor({ obs, getSchedule, getScene, getMedia = () => [], onPlayout, tickMs = 100, log = console, captions = null, getCaptions = () => null }) {
     this.obs = obs;
@@ -141,6 +195,7 @@ export class Scheduler {
     this.log = log;
     this.previous = {};
     this.current = {};   // per layer: what the layer is playing now (for the finish grace)
+    this.failed = {};    // per layer: { key, at } of the action that last failed
     this.overlay = {};   // overlay source → { visible, text } last sent to OBS
     this.overlayWarned = new Set();
     this.timer = null;
@@ -158,7 +213,7 @@ export class Scheduler {
   }
 
   // Forget what was playing so the next tick re-sends everything.
-  reset() { this.previous = {}; this.current = {}; this.overlay = {}; }
+  reset() { this.previous = {}; this.current = {}; this.failed = {}; this.overlay = {}; }
 
   activeState() { return { ...this.previous }; }
 
@@ -174,7 +229,14 @@ export class Scheduler {
       // a source a Video Instance uses as its bug / title / ads label is
       // shown and hidden by that instance, not by its own (empty) layer
       const layers = schedule.layers.filter((l) => !Object.hasOwn(overlay, l.sourceName) && !Object.hasOwn(this.overlay, l.sourceName));
-      const { actions, next } = diffActive(layers, schedule.clips, this.previous, now, files);
+      // a reset() during this tick replaces these, so what was sent before it
+      // is not remembered as playing
+      const { previous, failed } = this;
+      const { actions: wanted, next } = diffActive(layers, schedule.clips, previous, now, files);
+      const actions = wanted.filter(({ layer }) => {
+        const last = failed[layer.id];
+        return !last || last.key !== next[layer.id] || Math.abs(now - last.at) >= RETRY_MS;
+      });
       for (const action of actions) {
         try {
           if (await this.letFinish(action, now)) continue;
@@ -182,8 +244,10 @@ export class Scheduler {
           // beginning, and let it overrun its own card by that much more
           if (this.current[action.layer.id]?.waiting) { action.carry = Math.max(0, action.late || 0); action.late = 0; }
           await this.apply(action, scene, schedule, now);
-          this.previous[action.layer.id] = next[action.layer.id];
+          previous[action.layer.id] = next[action.layer.id];
+          delete failed[action.layer.id];
         } catch (err) {
+          failed[action.layer.id] = { key: next[action.layer.id], at: now };
           this.log.error(`playout ${action.type} on ${action.layer.sourceName}: ${err.message}`);
         }
       }

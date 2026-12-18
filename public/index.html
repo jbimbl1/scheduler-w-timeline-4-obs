@@ -43,7 +43,7 @@
             <select name="scene" id="scene-select" required>
               <option value="">Test the connection to load scenes…</option>
             </select>
-            <button type="button" id="btn-reload-scenes" class="btn icon" title="Reload scenes">↻</button>
+            <button type="button" id="btn-reload-scenes" class="btn icon" title="Reload scenes" aria-label="Reload scenes">↻</button>
           </div>
           <p class="hint">The sources in this scene become the layers of the timeline.</p>
         </fieldset>
@@ -63,6 +63,8 @@
           <label class="check"><input type="checkbox" name="captionsEnabled" /> Show now / next captions on music layers</label>
           <div id="caption-layers" class="check-list"></div>
           <p class="hint">Each music video shows the NOW bug, then the NEXT bug, shortly after it starts and again before it ends.</p>
+          <details id="caption-more" class="setup-more">
+          <summary>Caption sources, timing and cleanup</summary>
           <div class="row wrap">
             <label>Title text source <input name="captionTitleSource" type="text" placeholder="music_title" /></label>
             <label>Artist text source <input name="captionSubtitleSource" type="text" placeholder="music_subtitle" /></label>
@@ -86,13 +88,14 @@
           <label>Try a title <input id="caption-try" type="text" placeholder="Artist - Song (Official Music Video)" /></label>
           <p id="caption-preview" class="hint"></p>
           <p class="hint">Set font, size, colour and the Show / Hide Transition of these three sources in OBS. The scheduler only changes their text and the bug image.</p>
+          </details>
         </fieldset>
 
-        <div class="row actions end">
+        <div class="setup-foot">
+          <p id="setup-error" class="error" role="alert"></p>
           <button type="button" id="btn-cancel-setup" class="btn ghost hidden">Cancel</button>
           <button type="submit" id="btn-save-setup" class="btn primary">Save &amp; open timeline</button>
         </div>
-        <p id="setup-error" class="error"></p>
       </form>
     </div>
   </section>
@@ -102,57 +105,68 @@
     <div class="main-layout">
       <div class="stage">
         <header class="topbar">
-          <div class="status-line">
-            <span id="air-dot" class="air-dot off"></span>
-            <span id="air-text">Off Air</span>
-            <span class="sep">|</span>
-            <span id="clock-time">00:00:00</span>
-            <span class="sep">|</span>
-            <span id="clock-date">—</span>
-            <span id="obs-conn" class="conn-badge" title="OBS connection">OBS: connecting…</span>
+          <div class="bar-row bar-air">
+            <div class="status-line">
+              <span id="air-dot" class="air-dot unknown"></span>
+              <span id="air-text">Air status unknown</span>
+              <span class="sep">|</span>
+              <span id="clock-time">00:00:00</span>
+              <span id="clock-date">—</span>
+              <span id="obs-conn" class="conn-badge">Connecting to OBS…</span>
+            </div>
+            <div class="topbar-right">
+              <button id="btn-sync" class="btn" title="Sync layers with the OBS scene sources" aria-label="Sync">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4L3 9.5M3 4v5.5h5.5M4 13a8 8 0 0 0 14.3 4l2.7-2.5M21 20v-5.5h-5.5"/></svg><span class="lbl">Sync</span>
+              </button>
+              <button id="btn-live" class="btn pill live-btn" disabled>Go Live</button>
+              <span class="tool-sep"></span>
+              <button id="btn-settings" class="btn icon" title="Settings" aria-label="Settings">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9M16 4.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5zM8 14.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5z"/></svg>
+              </button>
+              <button id="btn-sidebar" class="btn icon" title="Media &amp; Templates" aria-label="Media and templates sidebar" aria-controls="sidebar" aria-expanded="true">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM15 5v14"/></svg>
+              </button>
+            </div>
           </div>
 
-          <div class="tools" id="tools">
-            <button class="tool active" data-tool="select" title="Selection tool (V)">
+          <div class="bar-row bar-edit tools" id="tools" role="toolbar" aria-label="Timeline tools">
+            <button class="tool active" data-tool="select" title="Selection tool (V)" aria-label="Selection tool" aria-pressed="true">
               <svg viewBox="0 0 24 24"><path d="M5 3l14 9-6 1.5L16.5 20l-2.3 1-3.4-6.6L6 18z"/></svg>
             </button>
-            <button class="tool" data-tool="razor" title="Razor tool (C)">
+            <button class="tool" data-tool="razor" title="Razor tool (C)" aria-label="Razor tool" aria-pressed="false">
               <svg viewBox="0 0 24 24"><path d="M3 7l9 9-3 3-9-9zM14 2l8 8-5 5-8-8z"/></svg>
             </button>
-            <button class="tool" data-tool="hand" title="Hand tool (H)">
+            <button class="tool" data-tool="hand" title="Hand tool (H)" aria-label="Hand tool" aria-pressed="false">
               <svg viewBox="0 0 24 24"><path d="M9 11V4a1.5 1.5 0 013 0v7m0-5a1.5 1.5 0 013 0v5m0-3a1.5 1.5 0 013 0v8a7 7 0 01-7 7h-1a7 7 0 01-6-3.4L3 13.5a1.6 1.6 0 012.8-1.6L9 15"/></svg>
             </button>
             <span class="tool-sep"></span>
-            <button class="tool toggle active" id="btn-snap" title="Snap (S)">
+            <button class="tool toggle active" id="btn-snap" title="Snap (S)" aria-label="Snap" aria-pressed="true">
               <svg viewBox="0 0 24 24"><path d="M6 3v8a6 6 0 0012 0V3M6 3h3m6 0h3M6 15v6m12-6v6"/></svg>
             </button>
-            <button class="tool" id="btn-undo" title="Undo (Ctrl+Z)">
+            <span class="tool-sep"></span>
+            <button class="tool" id="btn-undo" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>
               <svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 010 12h-3"/></svg>
             </button>
-            <button class="tool" id="btn-redo" title="Redo (Ctrl+Y)">
+            <button class="tool" id="btn-redo" title="Redo (Ctrl+Y)" aria-label="Redo" disabled>
               <svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5M20 9H10a6 6 0 000 12h3"/></svg>
             </button>
             <span class="tool-sep"></span>
-            <button class="tool" id="btn-zoom-out" title="Zoom out (-)">−</button>
-            <button class="tool" id="btn-zoom-reset" title="Default zoom: 24 hours (0)">24h</button>
-            <button class="tool" id="btn-zoom-in" title="Zoom in (+)">+</button>
-            <button class="tool" id="btn-follow" title="Jump back to Now (N)">⌖ Now</button>
-            <span id="zoom-label" class="zoom-label"></span>
-          </div>
-
-          <div class="topbar-right">
-            <button id="btn-sync" class="btn pill" title="Sync layers with the OBS scene sources">⟳ Sync</button>
-            <button id="btn-live" class="btn pill live-btn" disabled>Go Live</button>
-            <button id="btn-settings" class="btn round" title="Settings">⚙</button>
-            <button id="btn-sidebar" class="btn round" title="Media &amp; Templates">☰</button>
+            <span id="save-state" class="save-state idle" role="status"></span>
+            <span class="spacer"></span>
+            <button class="tool" id="btn-zoom-out" title="Zoom out (-)" aria-label="Zoom out">−</button>
+            <button class="tool" id="btn-zoom-reset" title="Default zoom: 24 hours (0)"><span id="zoom-label" class="zoom-label">24h</span></button>
+            <button class="tool" id="btn-zoom-in" title="Zoom in (+)" aria-label="Zoom in">+</button>
+            <span class="tool-sep"></span>
+            <button class="tool" id="btn-follow" title="Jump back to Now (N)">Now</button>
           </div>
         </header>
+        <div id="notice" class="notice hidden" role="status"></div>
 
         <div id="template-bar" class="template-bar hidden">
-          <span class="tb-title">Template editor</span>
-          <input id="template-name" type="text" placeholder="Template name" />
-          <span class="hint">Drag media from the sidebar onto the layers. Times are offsets from the template start.</span>
-          <span id="template-error" class="error"></span>
+          <span class="tb-title">Editing template</span>
+          <input id="template-name" type="text" placeholder="Template name" aria-label="Template name" />
+          <span id="template-error" class="error" role="alert"></span>
+          <span class="spacer"></span>
           <button id="btn-template-cancel" class="btn ghost">Cancel</button>
           <button id="btn-template-save" class="btn primary">Save template</button>
         </div>
@@ -164,21 +178,21 @@
         </div>
       </div>
 
-      <aside id="sidebar" class="sidebar">
+      <aside id="sidebar" class="sidebar" aria-label="Media and templates">
         <div class="tabs">
           <button class="tab active" data-tab="media">Media</button>
           <button class="tab" data-tab="templates">Templates</button>
         </div>
         <div class="tab-body" id="tab-media">
           <div class="sidebar-toolbar">
-            <input id="media-search" type="search" placeholder="Search media…" />
-            <button id="btn-media-refresh" class="btn icon" title="Rescan folders">↻</button>
+            <input id="media-search" type="search" placeholder="Search media…" aria-label="Search media" />
+            <button id="btn-media-refresh" class="btn icon" title="Rescan folders" aria-label="Rescan folders">↻</button>
           </div>
           <div id="media-list" class="card-list"></div>
         </div>
         <div class="tab-body hidden" id="tab-templates">
           <div class="sidebar-toolbar">
-            <input id="template-search" type="search" placeholder="Search templates…" />
+            <input id="template-search" type="search" placeholder="Search templates…" aria-label="Search templates" />
           </div>
           <div class="sidebar-toolbar">
             <button id="btn-template-from-selection" class="btn small">From selection</button>
@@ -187,28 +201,31 @@
           <div id="template-list" class="card-list"></div>
         </div>
         <div class="sidebar-foot">
-          <button class="btn wide" id="btn-video-instance" title="A block of videos from a folder (TV Shows, Movies…), sequential or random, with optional commercials. Click to configure, or drag onto a Media Source / VLC layer">Video Instance</button>
-          <button class="btn wide" id="btn-browser-instance" title="Click to configure, or drag onto the Browser Source layer">Browser Instance</button>
-          <button class="btn wide" id="btn-text-instance" title="Click to configure, or drag onto a Text source layer">Text Instance</button>
-          <button class="btn wide" id="btn-countdown-instance" title="Count down from a time (HH:MM:SS, MM:SS or SS) on a Text source. Click to configure, or drag onto a Text source layer">Countdown Instance</button>
-          <button class="btn wide" id="btn-show-source" title="Show any source while the pin is inside the card. Drag onto a layer, or double-click an empty spot on a layer.">Show Source</button>
-          <button class="btn wide" id="btn-mpv-instance" title="Play a URL (YouTube video / playlist, stream) or file through the mpv Media source. Click to configure, or drag onto the mpv Media layer">MPV Instance</button>
+          <div class="foot-head">Add to timeline <span>click or drag</span></div>
+          <div class="tiles">
+            <button class="tile" id="btn-video-instance" style="--c:var(--c-tv)" title="A block of videos from a folder (TV Shows, Movies…), sequential or random, with optional commercials. Click to configure, or drag onto a Media Source / VLC layer"><span class="swatch" data-icon="tv"></span>Video Instance</button>
+            <button class="tile" id="btn-browser-instance" style="--c:var(--c-browser)" title="Click to configure, or drag onto the Browser Source layer"><span class="swatch" data-icon="browser"></span>Browser Instance</button>
+            <button class="tile" id="btn-text-instance" style="--c:var(--c-text)" title="Click to configure, or drag onto a Text source layer"><span class="swatch" data-icon="text"></span>Text Instance</button>
+            <button class="tile" id="btn-countdown-instance" style="--c:var(--c-countdown)" title="Count down from a time (HH:MM:SS, MM:SS or SS) on a Text source. Click to configure, or drag onto a Text source layer"><span class="swatch" data-icon="countdown"></span>Countdown Instance</button>
+            <button class="tile" id="btn-show-source" style="--c:var(--c-show)" title="Show any source while the pin is inside the card. Drag onto a layer, or double-click an empty spot on a layer."><span class="swatch" data-icon="show"></span>Show Source</button>
+            <button class="tile" id="btn-mpv-instance" style="--c:var(--c-mpv)" title="Play a URL (YouTube video / playlist, stream) or file through the mpv Media source. Click to configure, or drag onto the mpv Media layer"><span class="swatch" data-icon="mpv"></span>MPV Instance</button>
+          </div>
         </div>
       </aside>
     </div>
   </section>
 
   <!-- context menu -->
-  <ul id="ctx-menu" class="ctx-menu hidden">
-    <li data-act="edit">Edit instance…</li>
-    <li data-act="split">Split at Now</li>
-    <li data-act="duplicate">Duplicate</li>
-    <li data-act="template">Save selection as template…</li>
-    <li class="sep"></li>
-    <li data-act="delete" class="danger">Delete</li>
-  </ul>
+  <div id="ctx-menu" class="ctx-menu hidden" role="menu" aria-label="Card actions" tabindex="-1">
+    <button type="button" role="menuitem" tabindex="-1" data-act="edit">Edit instance…<kbd aria-hidden="true">Enter</kbd></button>
+    <button type="button" role="menuitem" tabindex="-1" data-act="split">Split at Now<kbd aria-hidden="true">Ctrl+K</kbd></button>
+    <button type="button" role="menuitem" tabindex="-1" data-act="duplicate">Duplicate<kbd aria-hidden="true">Ctrl+D</kbd></button>
+    <button type="button" role="menuitem" tabindex="-1" data-act="template">Save selection as template…</button>
+    <div class="sep" role="separator"></div>
+    <button type="button" role="menuitem" tabindex="-1" data-act="delete" class="danger">Delete<kbd aria-hidden="true">Del</kbd></button>
+  </div>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast" role="status"></div>
 
   <script type="module" src="/js/app.js"></script>
 </body>

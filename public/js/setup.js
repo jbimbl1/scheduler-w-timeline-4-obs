@@ -3,7 +3,16 @@ import { api } from './api.js';
 
 const $ = (sel) => document.querySelector(sel);
 
-export function initSetup({ onSaved, onCancel }) {
+// What a failed OBS connection means, in words. The raw error belongs in a
+// title next to it, as "Details: …".
+export function obsProblem(error, { host, port } = {}) {
+  const e = String(error || '');
+  if (/authenticat|password/i.test(e)) return 'OBS rejected the password. Check it in Settings.';
+  if (/timed? ?out|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN/i.test(e)) return `No reply from ${host}:${port}. Check the address and firewall.`;
+  return `OBS is not answering at ${host}:${port}.`;
+}
+
+export function initSetup({ beforeSave, onSaved, onCancel }) {
   const view = $('#view-setup');
   const form = $('#setup-form');
   const folderList = $('#folder-list');
@@ -18,6 +27,7 @@ export function initSetup({ onSaved, onCancel }) {
   const captionLayersEl = $('#caption-layers');
   const captionTry = $('#caption-try');
   const captionPreview = $('#caption-preview');
+  const captionMore = $('#caption-more');
   let captionLayerIds = new Set();
 
   function captionField(name) { return form.elements[name]; }
@@ -44,6 +54,7 @@ export function initSetup({ onSaved, onCancel }) {
 
   function fillCaptions(c = {}) {
     captionField('captionsEnabled').checked = !!c.enabled;
+    captionMore.open = !!c.enabled;
     captionLayerIds = new Set(c.layerIds || []);
     captionField('captionTitleSource').value = c.titleSource || '';
     captionField('captionSubtitleSource').value = c.subtitleSource || '';
@@ -100,6 +111,10 @@ export function initSetup({ onSaved, onCancel }) {
   captionField('captionPatterns').addEventListener('input', schedulePreview);
   captionField('captionTitleIndent').addEventListener('input', schedulePreview);
 
+  captionField('captionsEnabled').addEventListener('change', (e) => { if (e.target.checked) captionMore.open = true; });
+  // the browser cannot point at a field with a bad value inside closed details
+  form.addEventListener('invalid', (e) => { const d = e.target.closest('details'); if (d) d.open = true; }, true);
+
   function creds() {
     const fd = new FormData(form);
     return { host: fd.get('host') || '127.0.0.1', port: Number(fd.get('port') || 4455), password: fd.get('password') || '' };
@@ -110,12 +125,16 @@ export function initSetup({ onSaved, onCancel }) {
     for (const f of folders) {
       const li = document.createElement('li');
       const span = document.createElement('span');
-      span.textContent = f;
+      const bdi = document.createElement('bdi');
+      bdi.dir = 'ltr';
+      bdi.textContent = f;
+      span.append(bdi);
       span.title = f;
       const del = document.createElement('button');
       del.type = 'button';
       del.textContent = '×';
       del.title = 'Remove folder';
+      del.setAttribute('aria-label', `Remove folder ${f}`);
       del.onclick = () => { folders = folders.filter((x) => x !== f); renderFolders(); };
       li.append(span, del);
       folderList.appendChild(li);
@@ -134,7 +153,9 @@ export function initSetup({ onSaved, onCancel }) {
   async function loadScenes(selected) {
     testResult.textContent = 'Connecting…';
     testResult.className = 'hint';
-    const r = await api.testObs(creds());
+    testResult.title = '';
+    const to = creds();
+    const r = await api.testObs(to);
     if (r.ok) {
       testResult.textContent = `Connected · ${r.scenes.length} scene${r.scenes.length === 1 ? '' : 's'}`;
       testResult.className = 'hint ok';
@@ -147,14 +168,16 @@ export function initSetup({ onSaved, onCancel }) {
         sceneSelect.appendChild(opt);
       }
     } else {
-      testResult.textContent = r.error || 'Connection failed';
+      testResult.textContent = obsProblem(r.error, to);
+      testResult.title = r.error ? `Details: ${r.error}` : '';
       testResult.className = 'hint bad';
     }
     return r.ok;
   }
 
-  $('#btn-test').onclick = () => loadScenes().catch((e) => { testResult.textContent = e.message; testResult.className = 'hint bad'; });
-  $('#btn-reload-scenes').onclick = () => loadScenes().catch(() => {});
+  const testFailed = (e) => { testResult.textContent = e.message; testResult.className = 'hint bad'; };
+  $('#btn-test').onclick = () => loadScenes().catch(testFailed);
+  $('#btn-reload-scenes').onclick = () => loadScenes().catch(testFailed);
   $('#btn-add-folder').onclick = addFolder;
   folderInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addFolder(); } });
   $('#btn-cancel-setup').onclick = () => onCancel?.();
@@ -164,15 +187,20 @@ export function initSetup({ onSaved, onCancel }) {
     errorEl.textContent = '';
     if (!sceneSelect.value) { errorEl.textContent = 'Pick an OBS scene (test the connection first to load the list).'; return; }
     if (!folders.length) { errorEl.textContent = 'Add at least one media folder.'; return; }
+    // with OBS out of reach the server only answers once its attempt timed out
     const btn = $('#btn-save-setup');
+    const label = btn.textContent;
     btn.disabled = true;
+    btn.textContent = 'Saving…';
     try {
+      await beforeSave?.();
       const r = await api.saveConfig({ obs: creds(), scene: sceneSelect.value, mediaFolders: folders, captions: collectCaptions() });
-      onSaved?.(r.config, r.status);
+      await onSaved?.(r.config, r.status);
     } catch (err) {
       errorEl.textContent = err.message;
     } finally {
       btn.disabled = false;
+      btn.textContent = label;
     }
   });
 
@@ -200,7 +228,7 @@ export function initSetup({ onSaved, onCancel }) {
       testResult.textContent = '';
       errorEl.textContent = '';
       view.classList.remove('hidden');
-      if (config?.setupComplete) loadScenes(config.scene).catch(() => {});
+      if (config?.setupComplete) loadScenes(config.scene).catch(testFailed);
     },
     hide() { view.classList.add('hidden'); },
   };

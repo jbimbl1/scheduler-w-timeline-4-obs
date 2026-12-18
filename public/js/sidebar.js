@@ -2,6 +2,8 @@
 // templates are listed A→Z. Cards drag onto the timeline; double-click or
 // the fx button opens the instance modal.
 import { api } from './api.js';
+import { confirmDialog } from './dialog.js';
+import { typeIconSvg } from './type-icons.js';
 import { naturalCompare } from '/shared/media-order.js';
 
 const $ = (sel) => document.querySelector(sel);
@@ -97,27 +99,30 @@ export function initSidebar(h = {}) {
       e.dataTransfer.effectAllowed = 'copy';
     });
   }
-  const fxButton = (title, onClick) => {
+  const fxButton = (title, name, onClick) => iconButton('fx', title, `Add ${name} with settings`, 'fx', onClick);
+  const iconButton = (text, title, label, cls, onClick) => {
     const b = document.createElement('button');
-    b.className = 'fx'; b.textContent = 'fx'; b.title = title;
+    b.className = cls; b.textContent = text; b.title = title;
+    b.setAttribute('aria-label', label);
     b.onclick = (e) => { e.stopPropagation(); onClick(); };
     return b;
   };
-  const iconButton = (text, title, cls, onClick) => {
-    const b = document.createElement('button');
-    b.className = cls; b.textContent = text; b.title = title;
-    b.onclick = (e) => { e.stopPropagation(); onClick(); };
-    return b;
+
+  // text only: the search words come from the user, names from the disk
+  const emptyNote = (text) => {
+    const d = document.createElement('div');
+    d.className = 'empty'; d.textContent = text;
+    return d;
   };
 
   // ---------- media tree ----------
   function renderMedia() {
     const q = search.value.trim().toLowerCase();
     mediaList.innerHTML = '';
-    if (!media.length) { mediaList.innerHTML = '<div class="empty">No media found. Check the folders in Settings.</div>'; return; }
+    if (!media.length) { mediaList.append(emptyNote('No media found. Add a folder in Settings, or rescan.')); return; }
     if (q) {
       const items = media.filter((m) => m.name.toLowerCase().includes(q) || m.relative.toLowerCase().includes(q)).sort((a, b) => naturalCompare(a.name, b.name));
-      if (!items.length) { mediaList.innerHTML = '<div class="empty">No matches.</div>'; return; }
+      if (!items.length) { mediaList.append(emptyNote(`Nothing matches “${search.value.trim()}”.`)); return; }
       for (const f of items) mediaList.append(fileRow(f, 0, true));
       return;
     }
@@ -134,7 +139,7 @@ export function initSidebar(h = {}) {
     row.innerHTML = `<span class="caret">${open ? '▾' : '▸'}</span><span class="badge folder">dir</span><span class="name"></span><span class="meta"></span>`;
     row.querySelector('.name').textContent = node.name;
     row.querySelector('.meta').textContent = `${countFiles(node)}`;
-    row.append(fxButton('Add this folder as a sequence / random instance', () => h.onOpenFolder?.({ path: node.path, name: node.name })));
+    row.append(fxButton('Add this folder as a sequence / random instance', node.name, () => h.onOpenFolder?.({ path: node.path, name: node.name })));
     row.onclick = () => { if (open) expanded.delete(node.path); else expanded.add(node.path); renderMedia(); };
     row.ondblclick = (e) => { e.preventDefault(); h.onOpenFolder?.({ path: node.path, name: node.name }); };
     setDrag(row, { kind: 'folder', folder: { path: node.path, name: node.name } });
@@ -155,7 +160,7 @@ export function initSidebar(h = {}) {
     const meta = card.querySelector('.meta');
     meta.textContent = file.type === 'image' ? fmtClock(DEFAULT_INSTANCE_MS) : (file.duration != null ? fmtClock(file.duration) : '…');
     if (file.type !== 'image' && file.duration == null) probeDuration(file).then((ms) => { meta.textContent = ms == null ? '?' : fmtClock(ms); meta.title = ms == null ? 'Length could not be read' : ''; });
-    card.append(fxButton('Add with settings…', () => h.onOpenFile?.(file)));
+    card.append(fxButton('Add with settings…', file.name, () => h.onOpenFile?.(file)));
     card.ondblclick = () => h.onOpenFile?.(file);
     setDrag(card, { kind: 'media', file });
     return card;
@@ -175,7 +180,7 @@ export function initSidebar(h = {}) {
       return words.every((w) => name.includes(w));
     });
     if (!shown.length) {
-      templateList.innerHTML = '<div class="empty">No templates match that search.</div>';
+      templateList.append(emptyNote(`Nothing matches “${templateSearch.value.trim()}”.`));
       return;
     }
     for (const t of [...shown].sort((a, b) => naturalCompare(a.name, b.name))) {
@@ -185,14 +190,9 @@ export function initSidebar(h = {}) {
       card.querySelector('.name').textContent = t.name;
       card.querySelector('.meta').textContent = `${t.clips.length} · ${fmtClock(t.span)}`;
       card.append(
-        fxButton('Add with schedule…', () => h.onOpenTemplate?.(t)),
-        iconButton('✎', 'Edit template', 'edit', () => h.onEditTemplate?.(t)),
-        iconButton('×', 'Delete template', 'del', () => {
-          if (!confirm(`Delete template “${t.name}”?`)) return;
-          templates = templates.filter((x) => x.id !== t.id);
-          api.putTemplates(templates).catch(() => {});
-          renderTemplates();
-        }),
+        fxButton('Add with schedule…', t.name, () => h.onOpenTemplate?.(t)),
+        iconButton('✎', 'Edit template', `Edit template ${t.name}`, 'edit', () => h.onEditTemplate?.(t)),
+        iconButton('×', 'Delete template', `Delete template ${t.name}`, 'del', () => deleteTemplate(t)),
       );
       card.ondblclick = () => h.onOpenTemplate?.(t);
       setDrag(card, { kind: 'template', template: t });
@@ -200,13 +200,41 @@ export function initSidebar(h = {}) {
     }
   }
 
+  async function deleteTemplate(t) {
+    if (!await confirmDialog({ title: `Delete template “${t.name}”?`, body: 'Cards already on the timeline stay.', confirm: 'Delete template', cancel: 'Keep' })) return;
+    templates = templates.filter((x) => x.id !== t.id);
+    renderTemplates();
+    try { await api.putTemplates(templates); } catch (e) {
+      // still on the server: show it again
+      if (!templates.some((x) => x.id === t.id)) templates = [...templates, t];
+      renderTemplates();
+      h.onToast?.(`Could not delete template “${t.name}”: ${e.message}`, true);
+    }
+  }
+
+  // ---------- open / closed ----------
+  // Beside the timeline on a wide window; over it, and closed to begin with,
+  // on a narrow one (same width as the media query in app.css).
+  const toggleBtn = $('#btn-sidebar');
+  const narrow = matchMedia('(max-width: 899px)');
+  let dockedClosed = false;
+  function setCollapsed(closed) {
+    sidebar.classList.toggle('collapsed', closed);
+    sidebar.inert = closed;   // off screen, so not reachable by Tab either
+    toggleBtn.setAttribute('aria-expanded', String(!closed));
+    if (!narrow.matches) dockedClosed = closed;
+  }
+  narrow.addEventListener('change', () => setCollapsed(narrow.matches || dockedClosed));
+  setCollapsed(narrow.matches);
+
   search.oninput = renderMedia;
   templateSearch.oninput = renderTemplates;
-  $('#btn-media-refresh').onclick = () => load(true);
-  $('#btn-sidebar').onclick = () => sidebar.classList.toggle('collapsed');
+  $('#btn-media-refresh').onclick = () => load(true).catch((e) => h.onToast?.(`Rescan failed: ${e.message}`, true));
+  toggleBtn.onclick = () => setCollapsed(!sidebar.classList.contains('collapsed'));
   $('#btn-template-new').onclick = () => h.onCreateTemplate?.();
   $('#btn-template-from-selection').onclick = () => h.onTemplateFromSelection?.();
 
+  for (const s of document.querySelectorAll('.swatch[data-icon]')) s.innerHTML = typeIconSvg(s.dataset.icon);
   const videoBtn = $('#btn-video-instance');
   setDrag(videoBtn, { kind: 'video' });
   videoBtn.onclick = () => h.onOpenVideo?.();
@@ -240,13 +268,14 @@ export function initSidebar(h = {}) {
     media: () => media,
     templates: () => templates,
     setTemplates(list) { templates = list; renderTemplates(); },
+    // Rejects when the server did not take it; the list is then unchanged.
     async upsertTemplate(t) {
-      const i = templates.findIndex((x) => x.id === t.id);
-      if (i >= 0) templates[i] = t; else templates = [...templates, t];
-      await api.putTemplates(templates);
+      const next = templates.some((x) => x.id === t.id) ? templates.map((x) => (x.id === t.id ? t : x)) : [...templates, t];
+      await api.putTemplates(next);
+      templates = next;
       renderTemplates();
       document.querySelector('.tab[data-tab="templates"]').click();
-      sidebar.classList.remove('collapsed');
+      setCollapsed(false);
     },
     refreshMedia: () => load(true),
   };
